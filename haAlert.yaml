@@ -3,38 +3,38 @@ description: >-
   Alerts when MVHR draw stays at 0W for 15m, exceeds 75W for 90m or goes
   offline/stale for 15m.
 triggers:
-  - trigger: numeric_state
+- trigger: numeric_state
     id: zero_power
     entity_id: sensor.tasmota_mvhr_energy_power
     below: 1
     for:
       minutes: 15
-  - trigger: numeric_state
+- trigger: numeric_state
     id: high_power
     entity_id: sensor.tasmota_mvhr_energy_power
     above: 75
     for:
       minutes: 90
-  - trigger: state
+- trigger: state
     id: offline
     entity_id: sensor.tasmota_mvhr_energy_power
     to:
-      - unavailable
-      - unknown
+- unavailable
+- unknown
     for:
       minutes: 15
-  - trigger: template
+- trigger: template
     id: stale
     value_template: >
       {% set s = states.sensor.tasmota_mvhr_energy_power %} {{ s is not none and
       s.state not in ['unavailable', 'unknown'] and (now() -
       s.last_reported).total_seconds() > (offline_mins * 60) }}
 conditions:
-  - condition: state
+- condition: state
     entity_id: switch.tasmota_mvhr
     state: 'on'
 actions:
-  - variables:
+- variables:
       val: '{{ states(''sensor.tasmota_mvhr_energy_power'') }}'
       issue_text: |
         {% if trigger.id == 'zero_power' %}
@@ -44,13 +44,13 @@ actions:
         {% else %}
           MVHR sensor offline or frozen for {{ offline_mins }}m.
         {% endif %}
-  - action: notify.mobile_app_g15p
+- action: notify.send_message
+    target:
+      entity_id: notify.gregs_phone
     data:
       title: '{{ this.attributes.friendly_name }}'
       message: '{{ issue_text }}'
-      data:
-        tag: '{{ this.entity_id }}'
-  - action: persistent_notification.create
+- action: persistent_notification.create
     data:
       title: '{{ this.attributes.friendly_name }}'
       message: '{{ issue_text }}'
