@@ -5,7 +5,7 @@ description: >-
 mode: single
 max_exceeded: silent
 variables:
-  humidity_alert: 4
+  humidity_alert: 3
   delta_alert: 10
   max_extensions: 6 # 15m base + 6 x 5m = 45m cap
 trigger_variables:
@@ -14,10 +14,10 @@ trigger_variables:
 triggers:
   - trigger: template
     id: ensuite_humidity
-    value_template: "{{ states('sensor.ensuitebathroomhumiditychange') | float(0) > 4 }}"
+    value_template: "{{ states('sensor.ensuitebathroomhumiditychange') | float(0) > 3 }}"
   - trigger: template
     id: family_humidity
-    value_template: "{{ states('sensor.familybathroomhumiditychange') | float(0) > 4 }}"
+    value_template: "{{ states('sensor.familybathroomhumiditychange') | float(0) > 3 }}"
   - trigger: template
     id: bathroom_delta
     value_template: >-
