@@ -31,7 +31,7 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 * **Asynchronous Execution (Strict Constraint):** The firmware must operate entirely within an asynchronous `asyncio` event loop. Blocking synchronous I/O operations are forbidden to prevent freezing the event loop, except during an active OTA download sequence.
 * **OTA Validation and Rollback:** Firmware updates are executed seamlessly via MQTT. To protect the inaccessible hardware, `/ota_pending.flag` is created before downloading new code and left on disk across the reboot. The `boot.py` script acts as a gatekeeper; if importing or running the new `main.py` raises an exception, `boot.py` restores `main_backup.py`, clears the flag, logs the rollback and resets. Once the new `main.py` completes MQTT discovery and publishes its first diagnostics heartbeat, it deletes `/ota_pending.flag` itself. Post-download OTA sleeps use `feed_sleep()` so the eight-second watchdog stays fed.
 * **Explicit `ugit` Ignore List:** Because `ugit` (`v2.1.0`) replaces `/config.json`'s `ignore` list whenever `ignore=[...]` is passed to `pull_all()` and supports exact path or directory-prefix matching only (no wildcards), `main.py` explicitly excludes all three Home Assistant YAML files, `/.gitignore`, `/ota_pending.flag` and `/fatal_crash.log` alongside documentation and backup files.
-* **Resilient Network Management:** Employs an exponential backoff retry loop coupled with an eight-second hardware watchdog timer and TCP pre-flight check. Underlying MQTT sockets are explicitly closed via `_close_client()` on any drop, `maintain_connection()` fails cleanly if publishing `online` fails, `send_discovery()` verifies all 21 publishes succeed and `main()` re-subscribes and re-runs discovery whenever a new `MQTTClient` session connects. Defensive system status prefixes (`nominal -`, `recovered -` and `error -`) provide clear dashboard telemetry.
+* **Resilient Network Management:** Employs an exponential backoff retry loop coupled with an eight-second hardware watchdog timer and TCP pre-flight check. Underlying MQTT sockets are explicitly closed via `_close_client()` on any drop, `maintain_connection()` fails cleanly if publishing `online` fails, `send_discovery()` verifies all 22 publishes succeed and `main()` re-subscribes and re-runs discovery whenever a new `MQTTClient` session connects. Defensive system status prefixes (`nominal -`, `recovered -` and `error -`) provide clear dashboard telemetry.
 * **Sensor Noise Reduction:** Implements a three-sample median filter combined with delta thresholds for temperature, humidity, efficiency and condensation drop to eliminate raw sensor jitter and prevent excessive MQTT state chatter. Derived metrics read live filtered `curr_temp` and `curr_hum` values rather than deadband-lagged `last_temp` and `last_hum` publish trackers.
 * **Hardware Abstraction for Relays:** Decouples logical switch states from physical relay board requirements, cleanly handling active-high solid-state triggering and separate power supplies.
 
@@ -40,7 +40,7 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 * **Microcontroller:** Raspberry Pi Pico 2 W
 * **I2C Bus Pins:** SCL on GPIO 6, SDA on GPIO 4 (running at 400kHz bus frequency)
 * **Multiplexer:** HW-617 / PCA9548A I2C multiplexer connected to GPIO 10 for hardware reset; address set to `0x70`
-* **Sensors:** Four SHT45 sensors mapped to Intake, Supply, Extract and Exhaust ducts via channel addresses 2 through 5 at address `0x44` (relative humidity clamped to `0.0%`–`100.0%` in `SHT45.read_temp_humidity()`)
+* **Sensors:** Four SHT45 sensors mapped to Intake, Supply, Extract and Exhaust ducts via channel addresses 2 through 5 at address `0x44` (CRC-8 verified via `SHT45.crc8_sht4x()` / `_validate_frame()`, relative humidity clamped to `0.0%`–`100.0%` and integrated heater driven via `SHT45.run_heater()`)
 * **Relay Output:** Pololu Isolated Solid-State Relay powered via VBUS (`5V`) and controlled via GPIO 9 using active-high logic (`1` for ON, `0` for OFF)
 
 ## Agent-Executable Runtime and Timing Specifications
@@ -56,7 +56,7 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 ## Error Handling and Exception Paths
 
 * **`MultiplexerError`:** Raised when I2C writes to the PCA9548A fail. Caught and isolated during channel switching to prevent crashing the main loop.
-* **`SensorReadError`:** Raised when command transmission or data read fails for an individual SHT45 sensor. Increments a failure counter; if failures reach three consecutive attempts, the specific duct availability is published as `offline`.
+* **`SensorReadError`:** Raised when command transmission, data read, six-byte frame length or CRC-8 checksum validation fails for an individual SHT45 sensor (logged to serial). Increments a failure counter; if failures reach three consecutive attempts, the specific duct availability is published as `offline`.
 * **MQTT Reconnect and Subscribe Errors:** Failures in `publish()`, `check_messages()`, `subscribe()` or `maintain_connection()` explicitly close the underlying socket via `_close_client()` and reset session discovery so Boost and OTA subscriptions are restored on the next successful connect.
 * **Boot Exceptions:** Exceptions raised during the initial import and execution of `main.py` are intercepted by `boot.py` to log a `/fatal_crash.log` and trigger the OTA rollback sequence if `/ota_pending.flag` is present.
 
@@ -112,6 +112,8 @@ Rounded to two decimal places. Positive values mean moisture is condensing insid
   * State: `homeassistant/switch/mvhr_monitor_relay/state`
 * **OTA Update Button Topics:**
   * Command: `homeassistant/button/mvhr_monitor_ota/set`
+* **Sensor Heater Button Topics:**
+  * Command: `homeassistant/button/mvhr_monitor_heater/set`
 * **Supply Efficiency Sensor Topics:**
   * State: `homeassistant/sensor/mvhr_monitor_efficiency/state`
   * Availability: `homeassistant/sensor/mvhr_monitor_efficiency/availability` (`online` / `offline`, combined with master availability via `availability_mode: all`)
@@ -152,7 +154,7 @@ Rounded to two decimal places. Positive values mean moisture is condensing insid
     "pico_temp": 28.4,
     "rssi": -65,
     "uptime": 3600,
-    "version": "1.9.3",
+    "version": "1.9.4",
     "reconnects": 1,
     "last_reset": "Power On",
     "crash_log": "",
@@ -340,6 +342,7 @@ The codebase adheres to strict MicroPython design standards:
 
 ## Major Version History
 
+* **v1.9.4:** Added Sensirion CRC-8 verification (`SHT45.crc8_sht4x()` and `_validate_frame()`), serial logging for `SensorReadError`, integrated heater driver (`SHT45.run_heater()`), `run_heater_cycle()` (defaulting to daily at `heater_interval_hours = 24.0` with a 60-second cooldown pausing duct and derived publishing while keeping MQTT and the watchdog active) and the Home Assistant **Heat Sensors** button (`homeassistant/button/mvhr_monitor_heater/set`, bringing verified `send_discovery()` publishes to 22).
 * **v1.9.3:** Fixed silent subscription loss after fast MQTT reconnects (resetting discovery on every new `MQTTClient` session, guarding `subscribe()` and checking all 21 `send_discovery()` publishes plus the initial `online` publish), closed orphaned MQTT sockets via `_close_client()`, switched derived efficiency and condensation calculations to live filtered `curr_temp` / `curr_hum` values, clamped SHT45 humidity to `0.0%`–`100.0%`, corrected condensation drop for exhaust air volume contraction and added `feed_sleep()` watchdog feeding during OTA waits.
 * **v1.9.2:** Added `/haAlert.yaml`, `/mvhr-trigger.yaml`, `/mvhr-efficiency-alert.yaml`, `/.gitignore`, `/ota_pending.flag` and `/fatal_crash.log` to `main.py`'s explicit `ugit.pull_all()` `ignore` list, fixed the OTA rollback handshake so `/ota_pending.flag` persists across reboot until MQTT discovery and the first heartbeat publish succeed and updated README Step 5 sample output to `boot.py v1.8.4`.
 * **v1.9.1:** Added extract-side heat exchanger efficiency (`calculate_mvhr_extract_efficiency()`) and condensation drop (`calculate_absolute_humidity()` and `calculate_condensation_drop()`) with dedicated MQTT discovery sensors (`mvhr_monitor_extract_efficiency` and `mvhr_monitor_condensation`), plus README documentation for `mvhr-efficiency-alert.yaml`.

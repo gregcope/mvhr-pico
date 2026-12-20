@@ -30,7 +30,7 @@ except ImportError:
     Optional = object
     Tuple = tuple
 
-app_version: str = "1.9.3"
+app_version: str = "1.9.4"
 
 # ==========================================
 # 1. CONFIGURATION
@@ -43,6 +43,12 @@ sensor_change_threshold_h: float = 1.0  # Percentage Relative Humidity
 efficiency_min_delta_c: float = 2.0  # Minimum |extract - intake| delta in °C
 efficiency_change_threshold_pct: float = 0.5  # Percentage points
 condensation_change_threshold_gm3: float = 0.1  # g/m³ change threshold
+
+# SHT45 Integrated Heater Settings (N TBC: 168.0 weekly, 24.0 daily, 0.0 manual only)
+heater_interval_hours: float = 24.0
+heater_command: bytes = b"\x39"  # 200 mW high power, one-second pulse at 3.3 V
+heater_pulse_wait_ms: int = 1100  # Margin above the one-second pulse duration
+heater_cooldown_secs: int = 60  # Seconds to pause duct publishing while cooling
 
 # Hardware and Network Timing
 watchdog_timeout_ms: int = 8000
@@ -123,6 +129,8 @@ device_serial: str = hexlify(machine.unique_id()).decode()
 system_status: str = "nominal - starting"
 last_published_status: str = ""
 force_sensor_publish: bool = False
+heater_requested: bool = False
+heater_active: bool = False
 
 
 def check_fatal_crash_log() -> str:
@@ -364,6 +372,33 @@ class SHT45:
         self.i2c: machine.SoftI2C = i2c_bus
         self.address: int = address
 
+    @staticmethod
+    def crc8_sht4x(data: bytes) -> int:
+        """Compute Sensirion SHT4x CRC-8 checksum (poly 0x31, init 0xFF)."""
+        crc: int = 0xFF
+        for byte in data:
+            crc ^= byte
+            # Process all eight bits from most significant to least significant
+            for _ in range(8):
+                if crc & 0x80:
+                    crc = ((crc << 1) ^ 0x31) & 0xFF
+                else:
+                    crc = (crc << 1) & 0xFF
+        return crc
+
+    def _validate_frame(self, data: bytes) -> None:
+        """Verify SHT45 six-byte response length and both CRC-8 bytes."""
+        if len(data) != 6:
+            raise SensorReadError(
+                f"Expected six bytes from SHT45, received {len(data)}"
+            )
+        # First CRC byte (index two) covers temperature bytes zero and one
+        if self.crc8_sht4x(data[0:2]) != data[2]:
+            raise SensorReadError("SHT45 temperature CRC mismatch")
+        # Second CRC byte (index five) covers humidity bytes three and four
+        if self.crc8_sht4x(data[3:5]) != data[5]:
+            raise SensorReadError("SHT45 humidity CRC mismatch")
+
     async def read_temp_humidity(self) -> Tuple[float, float]:
         """Triggers a high-precision measurement and returns temperature and humidity."""
         try:
@@ -381,6 +416,64 @@ class SHT45:
             raise SensorReadError(
                 "Failed to read data bytes from SHT45"
             ) from e
+
+        # Reject corrupted temperature or humidity frames before conversion
+        self._validate_frame(data)
+
+        t_ticks: int = (data[0] << 8) | data[1]
+        rh_ticks: int = (data[3] << 8) | data[4]
+
+        temperature: float = -45.0 + (175.0 * t_ticks / 65535.0)
+        humidity: float = -6.0 + (125.0 * rh_ticks / 65535.0)
+        # Clamp relative humidity to valid physical range (0.0% to 100.0%)
+        humidity = max(0.0, min(100.0, humidity))
+
+        return round(temperature, 2), round(humidity, 1)
+
+    async def run_heater(
+        self,
+        command: bytes = heater_command,
+        wait_ms: int = heater_pulse_wait_ms,
+    ) -> Tuple[float, float]:
+        """Activate the integrated SHT45 heater and return the heated reading.
+
+        Default command 0x39 runs the heater at 200 mW for one second at 3.3 V.
+        Returned values reflect the heated die rather than duct air.
+        """
+        # Map each of the six valid heater commands to a minimum wait in ms
+        valid_commands: Dict[bytes, int] = {
+            b"\x39": 1100,  # 200 mW, one second
+            b"\x32": 110,  # 200 mW, 0.1 seconds
+            b"\x2F": 1100,  # 110 mW, one second
+            b"\x24": 110,  # 110 mW, 0.1 seconds
+            b"\x1E": 1100,  # 20 mW, one second
+            b"\x15": 110,  # 20 mW, 0.1 seconds
+        }
+        if command not in valid_commands:
+            raise ValueError("Unsupported SHT45 heater command byte")
+
+        # Guarantee we wait past the end of the selected heater pulse
+        sleep_ms: int = max(wait_ms, valid_commands[command])
+
+        try:
+            self.i2c.writeto(self.address, command)
+        except OSError as e:
+            raise SensorReadError(
+                "Failed to send heater command to SHT45"
+            ) from e
+
+        # Yield asynchronously while the heater runs and shuts off automatically
+        await asyncio.sleep_ms(sleep_ms)
+
+        try:
+            data: bytes = self.i2c.readfrom(self.address, 6)
+        except OSError as e:
+            raise SensorReadError(
+                "Failed to read heated data from SHT45"
+            ) from e
+
+        # Verify both CRC bytes on the post-heater frame as well
+        self._validate_frame(data)
 
         t_ticks: int = (data[0] << 8) | data[1]
         rh_ticks: int = (data[3] << 8) | data[4]
@@ -438,6 +531,9 @@ class NetworkManager:
         )
         self.ota_cmd_topic: str = (
             f"homeassistant/button/{self.client_id}_ota/set"
+        )
+        self.heater_cmd_topic: str = (
+            f"homeassistant/button/{self.client_id}_heater/set"
         )
         self.efficiency_state_topic: str = (
             f"homeassistant/sensor/{self.client_id}_efficiency/state"
@@ -693,6 +789,20 @@ class NetworkManager:
                 return False
             time.sleep(0.1)
 
+            heater_config_topic: str = (
+                f"homeassistant/button/{self.client_id}_heater/config"
+            )
+            heater_payload: Dict[str, Any] = {
+                "name": "Heat Sensors",
+                "unique_id": f"{self.client_id}_{device_serial}_heater",
+                "command_topic": self.heater_cmd_topic,
+                "availability_topic": self.master_avail_topic,
+                "device": device_info,
+            }
+            if not self.publish(heater_config_topic, heater_payload):
+                return False
+            time.sleep(0.1)
+
             for channel, info in active_ducts.items():
                 duct_id: str = info["id"]
                 duct_name: str = info["name"]
@@ -847,6 +957,105 @@ class NetworkManager:
 # ==========================================
 # 3. THE MAIN LOOP & ASYNC TASKS
 # ==========================================
+def _build_sys_payload(network_controller: NetworkManager) -> Dict[str, Any]:
+    """Build standard system telemetry payload for heater status updates."""
+    internal_volts: float = internal_temp_sensor.read_u16() * (3.3 / 65535)
+    pico_temp_c: float = round(27 - (internal_volts - 0.706) / 0.001721, 1)
+    return {
+        "pico_temp": pico_temp_c,
+        "rssi": get_rssi(),
+        "uptime": time.time() - system_start_time_secs,
+        "version": app_version,
+        "reconnects": network_controller.reconnects,
+        "last_reset": last_reset_reason,
+        "crash_log": last_crash_log,
+        "status": system_status,
+    }
+
+
+async def run_heater_cycle(
+    mux: I2CMultiplexer,
+    sensor: SHT45,
+    network_controller: NetworkManager,
+) -> bool:
+    """Heat all active SHT45 sensors sequentially and pause duct publishing."""
+    global system_status, last_published_status, heater_requested, heater_active
+
+    # Block re-entrant button presses while heating or cooling down
+    heater_active = True
+    heater_requested = False
+    failed_ducts: List[str] = []
+    sys_topic: str = f"homeassistant/sensor/{client_id}_sys/state"
+
+    try:
+        system_status = "nominal - heating sensors"
+        print(system_status)
+        if network_controller.publish(
+            sys_topic, _build_sys_payload(network_controller)
+        ):
+            last_published_status = system_status
+
+        # Pulse one multiplexer channel at a time to stay inside WDT margins
+        for channel, info in active_ducts.items():
+            if watchdog is not None:
+                watchdog.feed()
+            duct_name: str = info["name"]
+            try:
+                mux.select_channel(channel)
+                heated_t, heated_h = await sensor.run_heater(
+                    command=heater_command,
+                    wait_ms=heater_pulse_wait_ms,
+                )
+                print(
+                    f"Heated {duct_name}: {heated_t} C, {heated_h}% RH (discarded)"
+                )
+                # Clear median buffers so post-cooldown reads publish fresh
+                info["history_t"].clear()
+                info["history_h"].clear()
+            except (MultiplexerError, SensorReadError, OSError, ValueError) as err:
+                failed_ducts.append(duct_name)
+                print(f"Heater failed for {duct_name}: {err}")
+
+            if watchdog is not None:
+                watchdog.feed()
+            await asyncio.sleep_ms(100)
+
+        # Pause duct and derived reads/publishing while sensors cool to duct air temp
+        system_status = f"nominal - heater cooldown ({heater_cooldown_secs}s)"
+        print(system_status)
+        if network_controller.publish(
+            sys_topic, _build_sys_payload(network_controller)
+        ):
+            last_published_status = system_status
+
+        for _ in range(max(0, heater_cooldown_secs)):
+            if watchdog is not None:
+                watchdog.feed()
+            # Keep MQTT alive and handle Boost relay commands during cooldown
+            network_controller.check_messages()
+            await asyncio.sleep(1)
+
+        if failed_ducts:
+            system_status = f"error - heater failed: {', '.join(failed_ducts)}"
+            print(system_status)
+            if network_controller.publish(
+                sys_topic, _build_sys_payload(network_controller)
+            ):
+                last_published_status = system_status
+            return False
+
+        system_status = "nominal - heater complete"
+        print(system_status)
+        if network_controller.publish(
+            sys_topic, _build_sys_payload(network_controller)
+        ):
+            last_published_status = system_status
+        return True
+    finally:
+        heater_active = False
+        heater_requested = False
+
+
 async def main() -> None:
     global system_status, last_published_status, force_sensor_publish, watchdog, last_crash_log
 
@@ -874,7 +1083,7 @@ async def main() -> None:
     )
 
     def sub_cb(topic: bytes, msg: bytes) -> None:
-        global system_status
+        global system_status, heater_requested
         topic_str: str = topic.decode("utf-8")
         msg_str: str = msg.decode("utf-8")
 
@@ -1010,11 +1219,21 @@ async def main() -> None:
                     feed_sleep(2)
                     machine.reset()
 
+        elif topic_str == network_controller.heater_cmd_topic:
+            if msg_str.upper() == "PRESS":
+                # Defer async heating to main loop to avoid blocking MQTT or WDT
+                if not heater_active:
+                    heater_requested = True
+                    print("Manual sensor heater cycle queued")
+                else:
+                    print("Sensor heater cycle already active; ignoring press")
+
     discovery_sent: bool = False
     last_discovery_reconnect: int = -1
     ota_flag_cleared: bool = False
     last_heartbeat_time_secs: float = 0
     last_loop_success_secs: float = time.time()
+    last_heater_time_secs: float = time.time()
     last_efficiency: float = -999.0
     last_eff_avail: str = "unknown"
     last_extract_efficiency: float = -999.0
@@ -1057,6 +1276,9 @@ async def main() -> None:
                 )
                 network_controller.client.subscribe(
                     network_controller.ota_cmd_topic.encode("utf-8")
+                )
+                network_controller.client.subscribe(
+                    network_controller.heater_cmd_topic.encode("utf-8")
                 )
             except (OSError, MQTTException) as err:
                 network_controller.last_disconnect_reason = (
@@ -1138,6 +1360,19 @@ async def main() -> None:
                 force_sensor_publish = True
                 last_heartbeat_time_secs = now_secs
 
+        heater_due: bool = (
+            heater_interval_hours > 0
+            and (now_secs - last_heater_time_secs)
+            >= (heater_interval_hours * 3600.0)
+        )
+        if heater_requested or heater_due:
+            await run_heater_cycle(mux, sensor, network_controller)
+            now_secs = time.time()
+            last_heater_time_secs = now_secs
+            last_loop_success_secs = now_secs
+            # Force immediate publish of fresh post-cooldown duct and derived readings
+            force_sensor_publish = True
+
         bus_fault_detected: bool = False
         offline_ducts: List[str] = []
 
@@ -1155,7 +1390,8 @@ async def main() -> None:
 
                 try:
                     temp, humidity = await sensor.read_temp_humidity()
-                except SensorReadError:
+                except SensorReadError as err:
+                    print(f"Sensor read error on {duct_name}: {err}")
                     info["fail_count"] += 1
                     if (
                         info["fail_count"] >= 3
