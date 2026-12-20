@@ -73,7 +73,26 @@ actions:
         - action: notify.persistent_notification
           data:
             title: MVHR Boost Extended
-            message: Levels still elevated (+5 mins).
+            message: >-
+              {%- set t = now().strftime('%H:%M') -%}
+              {%- set kh = states('sensor.kitchenhumiditychange') | float(0) -%}
+              {%- set sc = states('sensor.awair_element_59410_score') | float(100) -%}
+              {%- set lco2 = states('sensor.i_9psl_carbon_dioxide') | float(0) -%}
+              {%- set kco2 = states('sensor.awair_element_59410_carbon_dioxide') | float(0) -%}
+              {%- set ns = namespace(reasons=[]) -%}
+              {%- if kh > humidity_alert -%}
+                {%- set ns.reasons = ns.reasons + ['Kitchen Humidity ' ~ kh ~ '%/min > ' ~ humidity_alert ~ '%/min'] -%}
+              {%- endif -%}
+              {%- if sc < score_alert -%}
+                {%- set ns.reasons = ns.reasons + ['Kitchen Air Score ' ~ sc ~ ' < ' ~ score_alert] -%}
+              {%- endif -%}
+              {%- if lco2 > co2_alert -%}
+                {%- set ns.reasons = ns.reasons + ['Living Room CO2 ' ~ lco2 ~ ' ppm > ' ~ co2_alert ~ ' ppm'] -%}
+              {%- endif -%}
+              {%- if kco2 > co2_alert -%}
+                {%- set ns.reasons = ns.reasons + ['Kitchen CO2 ' ~ kco2 ~ ' ppm > ' ~ co2_alert ~ ' ppm'] -%}
+              {%- endif -%}
+              Extended {{ t }} (+5 mins): {{ ns.reasons | join('; ') if ns.reasons else 'Thresholds cleared' }}.
   - action: switch.turn_off
     target:
       entity_id: switch.loft_mvhr_monitor_boost
@@ -81,3 +100,4 @@ actions:
     data:
       title: MVHR Boost Off
       message: Levels back to normal.
+```[cite: 4]
