@@ -1,0 +1,80 @@
+alias: 'MVHR Efficiency & Condensation Alerts'
+description: >-
+  Reports sustained latent heat recovery (condensation) and alerts when
+  supply efficiency stays low while running in cold weather.
+trigger_variables:
+  cond_min_gm3: 0.5
+  hold_mins: 15
+  eff_min_pct: 70
+  hold_hours: 2
+  max_intake_c: 16
+  cooldown_secs: 43200
+triggers:
+  - trigger: numeric_state
+    id: condensing
+    entity_id: sensor.loft_mvhr_monitor_condensation_drop
+    above: 0.5
+    for:
+      minutes: 15
+  - trigger: numeric_state
+    id: low_efficiency
+    entity_id: sensor.loft_mvhr_monitor_heat_exchanger_efficiency
+    below: 70
+    for:
+      hours: 2
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.from_state is not none and
+         trigger.from_state.state not in ['unknown', 'unavailable'] }}
+  - condition: state
+    entity_id: switch.tasmota_mvhr
+    state: 'on'
+  - condition: numeric_state
+    entity_id: sensor.tasmota_mvhr_energy_power
+    above: 0
+  - condition: template
+    value_template: >-
+      {{ this.attributes.last_triggered is none or
+         (now() - this.attributes.last_triggered).total_seconds() > cooldown_secs }}
+  - condition: or
+    conditions:
+      - condition: trigger
+        id: condensing
+      - condition: and
+        conditions:
+          - condition: trigger
+            id: low_efficiency
+          - condition: numeric_state
+            entity_id: sensor.loft_mvhr_monitor_intake_temperature
+            below: 16
+actions:
+  - variables:
+      drop: "{{ states('sensor.loft_mvhr_monitor_condensation_drop') }}"
+      sup_eff: "{{ states('sensor.loft_mvhr_monitor_heat_exchanger_efficiency') }}"
+      ext_eff: "{{ states('sensor.loft_mvhr_monitor_extract_heat_exchanger_efficiency') }}"
+      pwr: "{{ states('sensor.tasmota_mvhr_energy_power') }}"
+      alert_title: >-
+        {%- if trigger.id == 'condensing' -%}
+          MVHR Recovering Latent Heat
+        {%- else -%}
+          Alert: MVHR low efficiency while running
+        {%- endif -%}
+      alert_text: >-
+        {%- if trigger.id == 'condensing' -%}
+          Bonus latent heat recovery active: {{ drop }} g/m³ condensing in the core for {{ hold_mins }}m (Supply eff: {{ sup_eff }}%, Extract eff: {{ ext_eff }}%).
+        {%- else -%}
+          Supply efficiency at {{ sup_eff }}% (< {{ eff_min_pct }}%) for {{ hold_hours }}h while drawing {{ pwr }}W (Extract eff: {{ ext_eff }}%). Check filters, bypass valve or airflow balance.
+        {%- endif -%}
+  - action: notify.send_message
+    target:
+      entity_id: notify.gregs_phone
+    data:
+      title: '{{ alert_title }}'
+      message: '{{ alert_text }}'
+  - action: persistent_notification.create
+    data:
+      title: '{{ alert_title }}'
+      message: '{{ alert_text }}'
+      notification_id: '{{ this.entity_id }}_{{ trigger.id }}'
+mode: single
