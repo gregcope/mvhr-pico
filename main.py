@@ -30,7 +30,7 @@ except ImportError:
     Optional = object
     Tuple = tuple
 
-app_version: str = "1.9.2"
+app_version: str = "1.9.3"
 
 # ==========================================
 # 1. CONFIGURATION
@@ -66,6 +66,8 @@ active_ducts: Dict[int, Dict[str, Any]] = {
     2: {
         "id": "intake",
         "name": "Intake",
+        "curr_temp": -999.0,
+        "curr_hum": -999.0,
         "last_temp": -999.0,
         "last_hum": -999.0,
         "last_avail": "unknown",
@@ -76,6 +78,8 @@ active_ducts: Dict[int, Dict[str, Any]] = {
     3: {
         "id": "supply",
         "name": "Supply",
+        "curr_temp": -999.0,
+        "curr_hum": -999.0,
         "last_temp": -999.0,
         "last_hum": -999.0,
         "last_avail": "unknown",
@@ -86,6 +90,8 @@ active_ducts: Dict[int, Dict[str, Any]] = {
     4: {
         "id": "extract",
         "name": "Extract",
+        "curr_temp": -999.0,
+        "curr_hum": -999.0,
         "last_temp": -999.0,
         "last_hum": -999.0,
         "last_avail": "unknown",
@@ -96,6 +102,8 @@ active_ducts: Dict[int, Dict[str, Any]] = {
     5: {
         "id": "exhaust",
         "name": "Exhaust",
+        "curr_temp": -999.0,
+        "curr_hum": -999.0,
         "last_temp": -999.0,
         "last_hum": -999.0,
         "last_avail": "unknown",
@@ -176,6 +184,15 @@ def get_rssi() -> int:
         return network.WLAN(network.STA_IF).status("rssi")
     except OSError:
         return -99
+
+
+def feed_sleep(seconds: int) -> None:
+    """Sleep synchronously in short steps while feeding the watchdog."""
+    # Step in 200 ms increments so the eight-second watchdog stays fed during OTA waits
+    for _ in range(seconds * 5):
+        if watchdog is not None:
+            watchdog.feed()
+        time.sleep_ms(200)
 
 
 def calculate_mvhr_efficiency(
@@ -280,10 +297,12 @@ def calculate_condensation_drop(
     exhaust_temp: Optional[float],
     exhaust_hum: Optional[float],
 ) -> Optional[float]:
-    """Calculate moisture removed inside the core (AH_extract - AH_exhaust).
+    """Calculate moisture removed inside the core per m³ of extract air.
 
-    Positive values (g/m³) indicate active condensation releasing latent heat.
-    Slightly negative values can occur from sensor noise or damp exhaust drift.
+    Adjusts exhaust absolute humidity back to extract-air volume using the
+    Kelvin temperature ratio to remove cooling contraction bias. Positive
+    values (g/m³) indicate active condensation releasing latent heat.
+    Slightly negative values can still occur from sensor noise or drift.
     """
     # Compute absolute humidity for both extract and exhaust ducts
     ah_extract: Optional[float] = calculate_absolute_humidity(
@@ -297,8 +316,16 @@ def calculate_condensation_drop(
     if ah_extract is None or ah_exhaust is None:
         return None
 
+    # Guard explicitly for static type narrowing before Kelvin ratio calculation
+    if extract_temp is None or exhaust_temp is None:
+        return None
+
+    # Reference exhaust moisture density back to extract-air volume (ideal gas law)
+    volume_ratio: float = (273.15 + exhaust_temp) / (273.15 + extract_temp)
+    ah_exhaust_adjusted: float = ah_exhaust * volume_ratio
+
     # Round moisture drop to two decimal places for smooth threshold detection
-    return round(ah_extract - ah_exhaust, 2)
+    return round(ah_extract - ah_exhaust_adjusted, 2)
 
 
 for i in range(10, 0, -1):
@@ -360,6 +387,8 @@ class SHT45:
 
         temperature: float = -45.0 + (175.0 * t_ticks / 65535.0)
         humidity: float = -6.0 + (125.0 * rh_ticks / 65535.0)
+        # Clamp relative humidity to valid physical range (0.0% to 100.0%)
+        humidity = max(0.0, min(100.0, humidity))
 
         return round(temperature, 2), round(humidity, 1)
 
@@ -428,6 +457,17 @@ class NetworkManager:
         self.condensation_avail_topic: str = (
             f"homeassistant/sensor/{self.client_id}_condensation/availability"
         )
+
+    def _close_client(self) -> None:
+        """Safely close the underlying MQTT socket before clearing the client."""
+        if self.client is not None:
+            # Close the underlying socket if present to avoid leaking lwIP descriptors
+            if hasattr(self.client, "sock") and self.client.sock is not None:
+                try:
+                    self.client.sock.close()
+                except OSError:
+                    pass
+            self.client = None
 
     def _parse_oserror(self, err: Exception) -> str:
         """Map OS exception codes to human readable disconnection reasons."""
@@ -518,7 +558,13 @@ class NetworkManager:
                 ):
                     self.client.sock.settimeout(5.0)
 
-                self.publish(self.master_avail_topic, "online", retain=True)
+                # Treat a failed online publish as a failed connection attempt
+                if not self.publish(
+                    self.master_avail_topic, "online", retain=True
+                ):
+                    raise MQTTException(
+                        "Failed to publish master availability"
+                    )
 
                 self.reconnects += 1
                 self.failed_attempts = 0
@@ -539,7 +585,7 @@ class NetworkManager:
                         f"Connect: {self._parse_oserror(err)}"
                     )
                 print(f"MQTT connection failed: {err}")
-                self.client = None
+                self._close_client()
 
         self.failed_attempts += 1
         if not system_status.startswith("recovered"):
@@ -587,7 +633,7 @@ class NetworkManager:
             print(
                 f"MQTT publish error to {topic}: {self.last_disconnect_reason}"
             )
-            self.client = None
+            self._close_client()
             return False
 
     def check_messages(self) -> None:
@@ -600,10 +646,14 @@ class NetworkManager:
                     f"Receive Drop: {self._parse_oserror(err)}"
                 )
                 print(f"MQTT check_msg error: {self.last_disconnect_reason}")
-                self.client = None
+                self._close_client()
 
     def send_discovery(self) -> bool:
-        """Send Home Assistant MQTT discovery configuration."""
+        """Send Home Assistant MQTT discovery configuration.
+
+        Returns False immediately if any publish fails so discovery retries
+        cleanly on the next reconnect.
+        """
         try:
             device_info: Dict[str, Any] = {
                 "identifiers": [self.client_id, device_serial],
@@ -624,7 +674,8 @@ class NetworkManager:
                 "availability_topic": self.master_avail_topic,
                 "device": device_info,
             }
-            self.publish(switch_config_topic, switch_payload)
+            if not self.publish(switch_config_topic, switch_payload):
+                return False
             time.sleep(0.1)
 
             ota_config_topic: str = (
@@ -638,7 +689,8 @@ class NetworkManager:
                 "availability_topic": self.master_avail_topic,
                 "device": device_info,
             }
-            self.publish(ota_config_topic, ota_payload)
+            if not self.publish(ota_config_topic, ota_payload):
+                return False
             time.sleep(0.1)
 
             for channel, info in active_ducts.items():
@@ -672,7 +724,8 @@ class NetworkManager:
                         "state_class": "measurement",
                         "device": device_info,
                     }
-                    self.publish(config_topic, payload)
+                    if not self.publish(config_topic, payload):
+                        return False
                     time.sleep(0.1)
 
             # Register Heat Exchanger Efficiency Sensor (supply side)
@@ -693,7 +746,8 @@ class NetworkManager:
                 "state_class": "measurement",
                 "device": device_info,
             }
-            self.publish(eff_config_topic, eff_payload)
+            if not self.publish(eff_config_topic, eff_payload):
+                return False
             time.sleep(0.1)
 
             # Register Extract Heat Exchanger Efficiency Sensor
@@ -714,7 +768,8 @@ class NetworkManager:
                 "state_class": "measurement",
                 "device": device_info,
             }
-            self.publish(ext_eff_config_topic, ext_eff_payload)
+            if not self.publish(ext_eff_config_topic, ext_eff_payload):
+                return False
             time.sleep(0.1)
 
             # Register Condensation Drop Sensor (no device_class because deltas can go negative)
@@ -735,7 +790,8 @@ class NetworkManager:
                 "state_class": "measurement",
                 "device": device_info,
             }
-            self.publish(cond_config_topic, cond_payload)
+            if not self.publish(cond_config_topic, cond_payload):
+                return False
             time.sleep(0.1)
 
             sys_sensors: List[Tuple] = [
@@ -778,7 +834,8 @@ class NetworkManager:
                     payload["unit_of_measurement"] = unit
                 if s_class:
                     payload["state_class"] = s_class
-                self.publish(topic, payload)
+                if not self.publish(topic, payload):
+                    return False
                 time.sleep(0.1)
 
             return True
@@ -875,6 +932,10 @@ async def main() -> None:
                         f"homeassistant/sensor/{client_id}_sys/state", sys_data
                     )
 
+                    # Feed watchdog immediately before blocking OTA HTTP downloads
+                    if watchdog is not None:
+                        watchdog.feed()
+
                     # Explicit ignore list overrides config.json in ugit v2.1.0
                     ugit.pull_all(
                         isconnected=True,
@@ -921,7 +982,7 @@ async def main() -> None:
                             f"homeassistant/sensor/{client_id}_sys/state",
                             sys_data,
                         )
-                        time.sleep(2)
+                        feed_sleep(2)
 
                     except OSError:
                         pass
@@ -932,7 +993,7 @@ async def main() -> None:
                     network_controller.publish(
                         f"homeassistant/sensor/{client_id}_sys/state", sys_data
                     )
-                    time.sleep(1)
+                    feed_sleep(1)
                     machine.reset()
 
                 except Exception as e:
@@ -946,10 +1007,11 @@ async def main() -> None:
                         os.remove("/ota_pending.flag")
                     except OSError:
                         pass
-                    time.sleep(2)
+                    feed_sleep(2)
                     machine.reset()
 
     discovery_sent: bool = False
+    last_discovery_reconnect: int = -1
     ota_flag_cleared: bool = False
     last_heartbeat_time_secs: float = 0
     last_loop_success_secs: float = time.time()
@@ -979,18 +1041,39 @@ async def main() -> None:
             await asyncio.sleep(2)
             continue
 
-        if network_controller.client and not discovery_sent:
-            network_controller.client.set_callback(sub_cb)
+        # Reset discovery whenever maintain_connection creates a new MQTTClient session
+        if (
+            network_controller.client is not None
+            and network_controller.reconnects != last_discovery_reconnect
+        ):
+            discovery_sent = False
 
-            network_controller.client.subscribe(
-                network_controller.relay_cmd_topic.encode("utf-8")
-            )
-            network_controller.client.subscribe(
-                network_controller.ota_cmd_topic.encode("utf-8")
-            )
+        if network_controller.client and not discovery_sent:
+            try:
+                network_controller.client.set_callback(sub_cb)
+
+                network_controller.client.subscribe(
+                    network_controller.relay_cmd_topic.encode("utf-8")
+                )
+                network_controller.client.subscribe(
+                    network_controller.ota_cmd_topic.encode("utf-8")
+                )
+            except (OSError, MQTTException) as err:
+                network_controller.last_disconnect_reason = (
+                    f"Subscribe Drop: {network_controller._parse_oserror(err)}"
+                )
+                print(
+                    f"MQTT subscribe error: {network_controller.last_disconnect_reason}"
+                )
+                network_controller._close_client()
+                discovery_sent = False
+                last_loop_success_secs = now_secs
+                await asyncio.sleep(2)
+                continue
 
             if network_controller.send_discovery():
                 discovery_sent = True
+                last_discovery_reconnect = network_controller.reconnects
                 current_state: str = (
                     "ON" if relay_pin.value() == 1 else "OFF"
                 )
@@ -1107,6 +1190,10 @@ async def main() -> None:
                     sorted_h[1] if len(sorted_h) == 3 else sorted_h[-1]
                 )
 
+                # Store live filtered readings for efficiency and condensation calculations
+                info["curr_temp"] = filtered_t
+                info["curr_hum"] = filtered_h
+
                 current_avail = "online"
 
                 if (
@@ -1164,9 +1251,9 @@ async def main() -> None:
             and extract_info["last_avail"] == "online"
         ):
             efficiency: Optional[float] = calculate_mvhr_efficiency(
-                supply_temp=supply_info["last_temp"],
-                extract_temp=extract_info["last_temp"],
-                intake_temp=intake_info["last_temp"],
+                supply_temp=supply_info["curr_temp"],
+                extract_temp=extract_info["curr_temp"],
+                intake_temp=intake_info["curr_temp"],
             )
         else:
             efficiency = None
@@ -1201,9 +1288,9 @@ async def main() -> None:
         ):
             extract_efficiency: Optional[float] = (
                 calculate_mvhr_extract_efficiency(
-                    extract_temp=extract_info["last_temp"],
-                    exhaust_temp=exhaust_info["last_temp"],
-                    intake_temp=intake_info["last_temp"],
+                    extract_temp=extract_info["curr_temp"],
+                    exhaust_temp=exhaust_info["curr_temp"],
+                    intake_temp=intake_info["curr_temp"],
                 )
             )
         else:
@@ -1240,16 +1327,16 @@ async def main() -> None:
                 ):
                     last_extract_efficiency = extract_efficiency
 
-        # Calculate and publish condensation drop (g/m³ removed inside the core)
+        # Calculate and publish condensation drop (g/m³ removed per m³ of extract air)
         if (
             extract_info["last_avail"] == "online"
             and exhaust_info["last_avail"] == "online"
         ):
             condensation_drop: Optional[float] = calculate_condensation_drop(
-                extract_temp=extract_info["last_temp"],
-                extract_hum=extract_info["last_hum"],
-                exhaust_temp=exhaust_info["last_temp"],
-                exhaust_hum=exhaust_info["last_hum"],
+                extract_temp=extract_info["curr_temp"],
+                extract_hum=extract_info["curr_hum"],
+                exhaust_temp=exhaust_info["curr_temp"],
+                exhaust_hum=exhaust_info["curr_hum"],
             )
         else:
             condensation_drop = None

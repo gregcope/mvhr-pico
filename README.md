@@ -20,7 +20,7 @@ mvhr-pico/
 
 ## Overview
 
-This project provides environmental monitoring and automation for Mechanical Ventilation with Heat Recovery systems. It polls Sensirion SHT45 sensors across four distinct duct channels using an HW-617 I2C multiplexer, applies median filtering and delta thresholds, calculates supply-side and extract-side heat exchanger efficiency alongside condensation drop (latent heat recovery indicator) and publishes telemetry to Home Assistant. Additionally, it manages an opto-isolated solid-state relay for the MVHR boost function.
+This project provides environmental monitoring and automation for Mechanical Ventilation with Heat Recovery systems. It polls Sensirion SHT45 sensors across four distinct duct channels using an HW-617 I2C multiplexer, applies median filtering and delta thresholds, calculates supply-side and extract-side heat exchanger efficiency alongside volume-corrected condensation drop (latent heat recovery indicator) and publishes telemetry to Home Assistant. Additionally, it manages an opto-isolated solid-state relay for the MVHR boost function.
 
 To ensure long-term reliability for inaccessible hardware, it features a remote Over the Air (OTA) update architecture using the `ugit` library, complete with a validation handshake, automatic fallback recovery and defensive code parsing.
 
@@ -29,10 +29,10 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 * **No Local Logging (Strict Constraint):** Local file logging is entirely prohibited during standard execution to prevent unnecessary write wear on the microcontroller flash storage. Standard built-in `print()` statements are used exclusively for serial debugging. All diagnostics and telemetry are routed live via MQTT to Home Assistant.
 * **Emergency Crash Logging:** Unhandled top-level exceptions are written to disk as `/fatal_crash.log`, transmitted upstream to Home Assistant via MQTT on the next clean boot and then safely deleted to prevent flash wear.
 * **Asynchronous Execution (Strict Constraint):** The firmware must operate entirely within an asynchronous `asyncio` event loop. Blocking synchronous I/O operations are forbidden to prevent freezing the event loop, except during an active OTA download sequence.
-* **OTA Validation and Rollback:** Firmware updates are executed seamlessly via MQTT. To protect the inaccessible hardware, `/ota_pending.flag` is created before downloading new code and left on disk across the reboot. The `boot.py` script acts as a gatekeeper; if importing or running the new `main.py` raises an exception, `boot.py` restores `main_backup.py`, clears the flag, logs the rollback and resets. Once the new `main.py` completes MQTT discovery and publishes its first diagnostics heartbeat, it deletes `/ota_pending.flag` itself.
+* **OTA Validation and Rollback:** Firmware updates are executed seamlessly via MQTT. To protect the inaccessible hardware, `/ota_pending.flag` is created before downloading new code and left on disk across the reboot. The `boot.py` script acts as a gatekeeper; if importing or running the new `main.py` raises an exception, `boot.py` restores `main_backup.py`, clears the flag, logs the rollback and resets. Once the new `main.py` completes MQTT discovery and publishes its first diagnostics heartbeat, it deletes `/ota_pending.flag` itself. Post-download OTA sleeps use `feed_sleep()` so the eight-second watchdog stays fed.
 * **Explicit `ugit` Ignore List:** Because `ugit` (`v2.1.0`) replaces `/config.json`'s `ignore` list whenever `ignore=[...]` is passed to `pull_all()` and supports exact path or directory-prefix matching only (no wildcards), `main.py` explicitly excludes all three Home Assistant YAML files, `/.gitignore`, `/ota_pending.flag` and `/fatal_crash.log` alongside documentation and backup files.
-* **Resilient Network Management:** Employs an exponential backoff retry loop coupled with an eight-second hardware watchdog timer and TCP pre-flight check. If Wi-Fi or MQTT communication fails repeatedly, the system safely backs off before triggering a clean hardware reset. Defensive system status prefixes (`nominal -`, `recovered -` and `error -`) provide clear dashboard telemetry.
-* **Sensor Noise Reduction:** Implements a three-sample median filter combined with delta thresholds for temperature, humidity, efficiency and condensation drop to eliminate raw sensor jitter and prevent excessive MQTT state chatter.
+* **Resilient Network Management:** Employs an exponential backoff retry loop coupled with an eight-second hardware watchdog timer and TCP pre-flight check. Underlying MQTT sockets are explicitly closed via `_close_client()` on any drop, `maintain_connection()` fails cleanly if publishing `online` fails, `send_discovery()` verifies all 21 publishes succeed and `main()` re-subscribes and re-runs discovery whenever a new `MQTTClient` session connects. Defensive system status prefixes (`nominal -`, `recovered -` and `error -`) provide clear dashboard telemetry.
+* **Sensor Noise Reduction:** Implements a three-sample median filter combined with delta thresholds for temperature, humidity, efficiency and condensation drop to eliminate raw sensor jitter and prevent excessive MQTT state chatter. Derived metrics read live filtered `curr_temp` and `curr_hum` values rather than deadband-lagged `last_temp` and `last_hum` publish trackers.
 * **Hardware Abstraction for Relays:** Decouples logical switch states from physical relay board requirements, cleanly handling active-high solid-state triggering and separate power supplies.
 
 ## Hardware Architecture and Pin Mappings
@@ -40,12 +40,12 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 * **Microcontroller:** Raspberry Pi Pico 2 W
 * **I2C Bus Pins:** SCL on GPIO 6, SDA on GPIO 4 (running at 400kHz bus frequency)
 * **Multiplexer:** HW-617 / PCA9548A I2C multiplexer connected to GPIO 10 for hardware reset; address set to `0x70`
-* **Sensors:** Four SHT45 sensors mapped to Intake, Supply, Extract and Exhaust ducts via channel addresses 2 through 5 at address `0x44`
+* **Sensors:** Four SHT45 sensors mapped to Intake, Supply, Extract and Exhaust ducts via channel addresses 2 through 5 at address `0x44` (relative humidity clamped to `0.0%`–`100.0%` in `SHT45.read_temp_humidity()`)
 * **Relay Output:** Pololu Isolated Solid-State Relay powered via VBUS (`5V`) and controlled via GPIO 9 using active-high logic (`1` for ON, `0` for OFF)
 
 ## Agent-Executable Runtime and Timing Specifications
 
-* **Watchdog Timeout:** `8000` ms (eight seconds). The hardware watchdog must be fed on every iteration of the main loop.
+* **Watchdog Timeout:** `8000` ms (eight seconds). The hardware watchdog must be fed on every iteration of the main loop, immediately before `ugit.pull_all()` and during post-OTA sleeps via `feed_sleep()`.
 * **Exponential Backoff Sequence:** Initial backoff is set to `1.0` second, scaling by a multiplier of two on each failure up to a maximum cap of `60.0` seconds.
 * **Failure Threshold:** Reaching 20 consecutive failed connection attempts triggers an automatic hardware reset via `machine.reset()`.
 * **Software Deadlock Guard:** The main loop monitors its own execution; if processing stalls for more than 120 seconds while MQTT is connected, a forced hardware reset is triggered.
@@ -57,11 +57,12 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 
 * **`MultiplexerError`:** Raised when I2C writes to the PCA9548A fail. Caught and isolated during channel switching to prevent crashing the main loop.
 * **`SensorReadError`:** Raised when command transmission or data read fails for an individual SHT45 sensor. Increments a failure counter; if failures reach three consecutive attempts, the specific duct availability is published as `offline`.
+* **MQTT Reconnect and Subscribe Errors:** Failures in `publish()`, `check_messages()`, `subscribe()` or `maintain_connection()` explicitly close the underlying socket via `_close_client()` and reset session discovery so Boost and OTA subscriptions are restored on the next successful connect.
 * **Boot Exceptions:** Exceptions raised during the initial import and execution of `main.py` are intercepted by `boot.py` to log a `/fatal_crash.log` and trigger the OTA rollback sequence if `/ota_pending.flag` is present.
 
 ## Heat Exchanger Efficiency and Condensation Calculations
 
-The Pico calculates three derived performance metrics directly in `main.py` and publishes them to Home Assistant via MQTT discovery without requiring an airflow sensor or kWh metering.
+The Pico calculates three derived performance metrics directly in `main.py` using live filtered `curr_temp` and `curr_hum` values (not deadband-lagged MQTT publish values) and publishes them to Home Assistant via MQTT discovery without requiring an airflow sensor or kWh metering.
 
 ### 1. Supply-Side Efficiency (`calculate_mvhr_efficiency()`)
 
@@ -81,11 +82,12 @@ Rounded to one decimal place using filtered Intake (channel 2), Extract (channel
 
 ### 3. Condensation Drop (`calculate_absolute_humidity()` and `calculate_condensation_drop()`)
 
-Derives absolute humidity (g/m³) on Extract (channel 4) and Exhaust (channel 5) using the Magnus-Tetens saturation vapour pressure approximation and ideal gas law:
+Derives absolute humidity (g/m³) on Extract (channel 4) and Exhaust (channel 5) using the Magnus-Tetens saturation vapour pressure approximation and ideal gas law, then scales Exhaust absolute humidity back to Extract-air volume to remove cooling contraction bias:
 
 ```text
 AH (g/m³) = (6.112 * exp((17.67 * T) / (T + 243.5)) * RH * 2.1674) / (273.15 + T)
-condensation_drop (g/m³) = AH_extract - AH_exhaust
+AH_exhaust_adj = AH_exhaust * ((273.15 + T_exhaust) / (273.15 + T_extract))
+condensation_drop (g/m³) = AH_extract - AH_exhaust_adj
 ```
 
 Rounded to two decimal places. Positive values mean moisture is condensing inside the heat exchanger core and releasing bonus latent heat. Supply-side enthalpy efficiency and kWh recovery are intentionally omitted because a standard non-ERV core drains condensate away rather than returning water vapour to supply air, and no airflow sensor is fitted.
@@ -96,8 +98,9 @@ Rounded to two decimal places. Positive values mean moisture is condensing insid
 * **Zero or tiny temperature deltas:** When `abs(extract - intake) < 2.0°C`, both efficiency functions return `None` and publish `offline` (`Unavailable` in Home Assistant) to prevent `ZeroDivisionError` and heavy noise amplification during spring and autumn shoulder seasons.
 * **Summer cooling recovery:** Using `abs(temp_delta)` keeps both efficiency calculations valid when outside air is warmer than extract air, as both numerator and denominator are negative and cancel out.
 * **Values outside `0%`–`100%`:** Efficiency results are intentionally unclamped so summer bypass fan heat gain, defrost airflow imbalance or calibration drift stay visible rather than being clipped.
+* **Relative humidity clamping and contraction bias:** `SHT45.read_temp_humidity()` clamps raw humidity readings to `0.0%`–`100.0%` before rounding so saturated Exhaust readings cannot exceed `100%`. Scaling `AH_exhaust` by the Kelvin temperature ratio prevents dry cooled air from appearing as a negative condensation drop.
 * **Missing or sentinel values:** Each metric publishes `offline` unless all of its required duct sensors are `online` and none hold the `-999.0` startup sentinel. Condensation drop also rejects temperatures at or below `-243.5°C` and negative relative humidity values.
-* **Negative condensation drop and damp Exhaust sensors:** Slightly negative `condensation_drop` values can occur from minor sensor noise or drift when the Exhaust sensor sits near 100% RH during heavy condensation. `device_class` is intentionally omitted on the Condensation Drop discovery payload (while retaining `unit_of_measurement: "g/m³"` and `state_class: "measurement"`) so Home Assistant records long-term statistics cleanly without rejecting negative deltas.
+* **Negative condensation drop and damp Exhaust sensors:** Slightly negative `condensation_drop` values can still occur from minor sensor noise or drift when the Exhaust sensor sits near 100% RH during heavy condensation. `device_class` is intentionally omitted on the Condensation Drop discovery payload (while retaining `unit_of_measurement: "g/m³"` and `state_class: "measurement"`) so Home Assistant records long-term statistics cleanly without rejecting negative deltas.
 * **MVHR powered off or in maintenance:** Because the Pico remains powered during maintenance, derived metrics reflect stagnant duct air when the unit is off. Ignore or filter them in dashboards and alerts whenever `switch.tasmota_mvhr` is not `on`.
 * **Polling skew and airflow imbalance:** Channels are read sequentially and assume balanced airflow without accounting for latent moisture energy in the temperature ratios. Short-lived spikes can occur during sudden boost or humidity transitions.
 
@@ -149,7 +152,7 @@ Rounded to two decimal places. Positive values mean moisture is condensing insid
     "pico_temp": 28.4,
     "rssi": -65,
     "uptime": 3600,
-    "version": "1.9.2",
+    "version": "1.9.3",
     "reconnects": 1,
     "last_reset": "Power On",
     "crash_log": "",
@@ -207,7 +210,7 @@ Combined standalone informational and diagnostic automation kept separate from b
   * Places the `sensor.loft_mvhr_monitor_intake_temperature` below `16°C` check inside `conditions:` for `low_efficiency` only, preventing warm-weather bypass periods from triggering the shared cooldown without sending an alert.
 * **Notifications and Concurrency:** Sends both `notify.send_message` (`notify.gregs_phone`) and `persistent_notification.create` with `notification_id: '{{ this.entity_id }}_{{ trigger.id }}'` so positive condensation updates never overwrite low-efficiency warnings. Runs in `single` mode.
 * **Dependencies:**
-  * `sensor.loft_mvhr_monitor_condensation_drop`, `sensor.loft_mvhr_monitor_heat_exchanger_efficiency`, `sensor.loft_mvhr_monitor_extract_heat_exchanger_efficiency` and `sensor.loft_mvhr_monitor_intake_temperature` (verify exact entity IDs in Home Assistant after updating to `v1.9.2`)
+  * `sensor.loft_mvhr_monitor_condensation_drop`, `sensor.loft_mvhr_monitor_heat_exchanger_efficiency`, `sensor.loft_mvhr_monitor_extract_heat_exchanger_efficiency` and `sensor.loft_mvhr_monitor_intake_temperature` (verify exact entity IDs in Home Assistant after updating to `v1.9.3`)
   * `switch.tasmota_mvhr` and `sensor.tasmota_mvhr_energy_power`
   * `notify.send_message` targeting `notify.gregs_phone`
   * `persistent_notification.create`
@@ -233,7 +236,7 @@ Combined standalone informational and diagnostic automation kept separate from b
 
 * **Maintenance suppression test:** With `switch.tasmota_mvhr` set to `off` or `unavailable`, open each automation's **Conditions** block in the UI and click **Test** — it should report **Condition did not pass**.
 * **Boost extension test:** After the next real boost run (at `101`W), open **Traces** for `MVHR Smart Boost Trigger` and check the `repeat` step after 15 minutes to confirm `p > MVHR_POWER_MIN` evaluates true while thresholds remain breached.
-* **Efficiency entity check:** After flashing `v1.9.2` via OTA, confirm the four `sensor.loft_mvhr_monitor_*` entities referenced in `mvhr-efficiency-alert.yaml` match the exact entity IDs discovered under the **MVHR Monitor** device in Home Assistant.
+* **Efficiency entity check:** After flashing `v1.9.3` via OTA, confirm the four `sensor.loft_mvhr_monitor_*` entities referenced in `mvhr-efficiency-alert.yaml` match the exact entity IDs discovered under the **MVHR Monitor** device in Home Assistant.
 
 ## Required Files for a New Installation
 
@@ -337,6 +340,7 @@ The codebase adheres to strict MicroPython design standards:
 
 ## Major Version History
 
+* **v1.9.3:** Fixed silent subscription loss after fast MQTT reconnects (resetting discovery on every new `MQTTClient` session, guarding `subscribe()` and checking all 21 `send_discovery()` publishes plus the initial `online` publish), closed orphaned MQTT sockets via `_close_client()`, switched derived efficiency and condensation calculations to live filtered `curr_temp` / `curr_hum` values, clamped SHT45 humidity to `0.0%`–`100.0%`, corrected condensation drop for exhaust air volume contraction and added `feed_sleep()` watchdog feeding during OTA waits.
 * **v1.9.2:** Added `/haAlert.yaml`, `/mvhr-trigger.yaml`, `/mvhr-efficiency-alert.yaml`, `/.gitignore`, `/ota_pending.flag` and `/fatal_crash.log` to `main.py`'s explicit `ugit.pull_all()` `ignore` list, fixed the OTA rollback handshake so `/ota_pending.flag` persists across reboot until MQTT discovery and the first heartbeat publish succeed and updated README Step 5 sample output to `boot.py v1.8.4`.
 * **v1.9.1:** Added extract-side heat exchanger efficiency (`calculate_mvhr_extract_efficiency()`) and condensation drop (`calculate_absolute_humidity()` and `calculate_condensation_drop()`) with dedicated MQTT discovery sensors (`mvhr_monitor_extract_efficiency` and `mvhr_monitor_condensation`), plus README documentation for `mvhr-efficiency-alert.yaml`.
 * **v1.9.0:** Added on-device heat exchanger thermal efficiency calculation (`calculate_mvhr_efficiency()`) with sub-zero and small-delta guards, dedicated Home Assistant MQTT discovery sensor (`mvhr_monitor_efficiency`) and updated README documentation for `mvhr-trigger.yaml` and `haAlert.yaml`.
