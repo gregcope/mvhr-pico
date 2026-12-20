@@ -5,8 +5,8 @@ description: >-
 mode: single
 max_exceeded: silent
 variables:
-  humidity_alert: 3
-  delta_alert: 10
+  humidity_alert: 3.0
+  delta_alert: 8.0
   max_extensions: 6 # 15m base + 6 x 5m = 45m cap
 trigger_variables:
   mvhr_power_min: 0
@@ -14,20 +14,23 @@ trigger_variables:
 triggers:
   - trigger: template
     id: ensuite_humidity
-    value_template: "{{ states('sensor.ensuitebathroomhumiditychange') | float(0) > 3 }}"
+    value_template: "{{ states('sensor.ensuitebathroomhumiditychange') | float(0) > 3.0 }}"
   - trigger: template
     id: family_humidity
-    value_template: "{{ states('sensor.familybathroomhumiditychange') | float(0) > 3 }}"
+    value_template: "{{ states('sensor.familybathroomhumiditychange') | float(0) > 3.0 }}"
   - trigger: template
     id: bathroom_delta
     value_template: >-
-      {% set bath = states('sensor.xiamo_4_humidity') | float(0) %}
+      {% set wet = [
+        states('sensor.xiamo_4_humidity') | float(0),
+        states('sensor.i_9psl_humidity_2') | float(0)
+      ] | max %}
       {% set dry = [
         states('sensor.i_9psl_humidity') | float(0),
         states('sensor.xiamo_2_humidity') | float(0),
         states('sensor.awair_element_59410_humidity') | float(0)
       ] | sort %}
-      {{ (bath - dry[1]) > 10 }}
+      {{ (wet - dry[1]) > 8.0 }}
 conditions:
   - condition: state
     entity_id: switch.tasmota_mvhr
@@ -45,13 +48,16 @@ actions:
       title: MVHR Shower Boost On
       message: >-
         {%- set t = now().strftime('%H:%M') -%}
-        {%- set bath = states('sensor.xiamo_4_humidity') | float(0) -%}
+        {%- set wet = [
+          states('sensor.xiamo_4_humidity') | float(0),
+          states('sensor.i_9psl_humidity_2') | float(0)
+        ] | max -%}
         {%- set dry = [
           states('sensor.i_9psl_humidity') | float(0),
           states('sensor.xiamo_2_humidity') | float(0),
           states('sensor.awair_element_59410_humidity') | float(0)
         ] | sort -%}
-        Boost On {{ t }} ({{ trigger.id }}): Bathroom {{ bath | round(1) }}% vs dry median {{ dry[1] | round(1) }}%.
+        Boost On {{ t }} ({{ trigger.id }}): Wet max {{ wet | round(1) }}% vs dry median {{ dry[1] | round(1) }}%.
   - delay: '00:15:00'
   - repeat:
       while:
@@ -70,13 +76,16 @@ actions:
                    or states('sensor.familybathroomhumiditychange') | float(0) > humidity_alert }}
             - condition: template
               value_template: >-
-                {% set bath = states('sensor.xiamo_4_humidity') | float(0) %}
+                {% set wet = [
+                  states('sensor.xiamo_4_humidity') | float(0),
+                  states('sensor.i_9psl_humidity_2') | float(0)
+                ] | max %}
                 {% set dry = [
                   states('sensor.i_9psl_humidity') | float(0),
                   states('sensor.xiamo_2_humidity') | float(0),
                   states('sensor.awair_element_59410_humidity') | float(0)
                 ] | sort %}
-                {{ (bath - dry[1]) > delta_alert }}
+                {{ (wet - dry[1]) > delta_alert }}
       sequence:
         - delay: '00:05:00'
         - action: notify.persistent_notification
