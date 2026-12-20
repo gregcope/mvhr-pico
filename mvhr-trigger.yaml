@@ -1,65 +1,59 @@
-alias: MVHR Smart Boost Trigger
+alias: MVHR Air Quality Boost
 description: >-
-  Triggers MVHR boost based on humidity spikes or poor air quality, with
-  re-evaluation and notifications.
+  Triggers MVHR boost for CO2, air score or kitchen humidity spikes without
+  contending with bathroom shower runs.
+mode: single
+max_exceeded: silent
+trigger_variables:
+  humidity_alert: 4
+  score_alert: 10
+  co2_alert: 1200
+  mvhr_power_min: 0
+  mvhr_power_max: 75
 triggers:
   - trigger: template
     id: kitchen_humidity
-    value_template: '{{ states(''sensor.kitchenhumiditychange'') | float(0) > HUMIDITY_ALERT }}'
-  - trigger: template
-    id: ensuite_humidity
-    value_template: >-
-      {{ states('sensor.ensuitebathroomhumiditychange') | float(0) >
-      HUMIDITY_ALERT }}
-  - trigger: template
-    id: family_humidity
-    value_template: >-
-      {{ states('sensor.familybathroomhumiditychange') | float(0) >
-      HUMIDITY_ALERT }}
+    value_template: "{{ states('sensor.kitchenhumiditychange') | float(0) > humidity_alert }}"
   - trigger: template
     id: poor_air_score
-    value_template: >-
-      {{ states('sensor.awair_element_59410_score') | float(100) < SCORE_ALERT
-      }}
+    value_template: "{{ states('sensor.awair_element_59410_score') | float(100) < score_alert }}"
   - trigger: template
     id: living_co2
-    value_template: '{{ states(''sensor.i_9psl_carbon_dioxide'') | float(0) > CO2_ALERT }}'
+    value_template: "{{ states('sensor.i_9psl_carbon_dioxide') | float(0) > co2_alert }}"
   - trigger: template
     id: kitchen_co2
-    value_template: >-
-      {{ states('sensor.awair_element_59410_carbon_dioxide') | float(0) >
-      CO2_ALERT }}
+    value_template: "{{ states('sensor.awair_element_59410_carbon_dioxide') | float(0) > co2_alert }}"
 conditions:
   - condition: state
     entity_id: switch.tasmota_mvhr
     state: 'on'
   - condition: template
     value_template: >-
-      {% set p = states('sensor.tasmota_mvhr_energy_power') | float(0) %} {{ p >
-      MVHR_POWER_MIN and p <= MVHR_POWER_MAX }}
+      {% set p = states('sensor.tasmota_mvhr_energy_power') | float(0) %}
+      {{ p > mvhr_power_min and p <= mvhr_power_max }}
 actions:
-  - target:
+  - action: switch.turn_on
+    target:
       entity_id: switch.loft_mvhr_monitor_boost
-    action: switch.turn_on
-  - data:
+  - action: notify.persistent_notification
+    data:
       title: MVHR Boost On
       message: >-
-        {%- set t = now().strftime('%H:%M') -%} {%- set alerts = {
-          'kitchen_humidity': ('Kitchen Humidity', 'sensor.kitchenhumiditychange', '>', HUMIDITY_ALERT, '%/min'),
-          'ensuite_humidity': ('Ensuite Humidity', 'sensor.ensuitebathroomhumiditychange', '>', HUMIDITY_ALERT, '%/min'),
-          'family_humidity': ('Family Bathroom Humidity', 'sensor.familybathroomhumiditychange', '>', HUMIDITY_ALERT, '%/min'),
-          'poor_air_score': ('Kitchen Air Score', 'sensor.awair_element_59410_score', '<', SCORE_ALERT, ''),
-          'living_co2': ('Living Room CO2', 'sensor.i_9psl_carbon_dioxide', '>', CO2_ALERT, 'ppm'),
-          'kitchen_co2': ('Kitchen CO2', 'sensor.awair_element_59410_carbon_dioxide', '>', CO2_ALERT, 'ppm')
-        } -%} {%- set item = alerts.get(trigger.id) if trigger is defined else
-        none -%} {%- if item -%}
+        {%- set t = now().strftime('%H:%M') -%}
+        {%- set alerts = {
+          'kitchen_humidity': ('Kitchen Humidity', 'sensor.kitchenhumiditychange', '>', humidity_alert, '%/min'),
+          'poor_air_score': ('Kitchen Air Score', 'sensor.awair_element_59410_score', '<', score_alert, ''),
+          'living_co2': ('Living Room CO2', 'sensor.i_9psl_carbon_dioxide', '>', co2_alert, 'ppm'),
+          'kitchen_co2': ('Kitchen CO2', 'sensor.awair_element_59410_carbon_dioxide', '>', co2_alert, 'ppm')
+        } -%}
+        {%- set item = alerts.get(trigger.id) if trigger is defined else none -%}
+        {%- if item -%}
           {%- set unit = state_attr(item[1], 'unit_of_measurement') or item[4] -%}
           {%- set val = states(item[1]) ~ (' ' ~ unit if unit else '') -%}
           Boost On {{ t }}: {{ item[0] }}: {{ val }} {{ item[2] }} {{ item[3] }}
         {%- else -%}
           Boost On {{ t }}: Manual trigger
         {%- endif -%}
-    action: notify.persistent_notification
   - delay: '00:15:00'
   - repeat:
       while:
@@ -67,36 +61,23 @@ actions:
           entity_id: switch.tasmota_mvhr
           state: 'on'
         - condition: template
-          value_template: >-
-            {% set p = states('sensor.tasmota_mvhr_energy_power') | float(0) %}
-            {{ p > MVHR_POWER_MIN }}
+          value_template: "{{ (states('sensor.tasmota_mvhr_energy_power') | float(0)) > mvhr_power_min }}"
         - condition: template
           value_template: |-
-            {{ states('sensor.i_9psl_carbon_dioxide') | float(0) > CO2_ALERT or
-               states('sensor.awair_element_59410_carbon_dioxide') | float(0) > CO2_ALERT or
-               states('sensor.awair_element_59410_score') | float(100) < SCORE_ALERT or
-               states('sensor.kitchenhumiditychange') | float(0) > HUMIDITY_ALERT or
-               states('sensor.ensuitebathroomhumiditychange') | float(0) > HUMIDITY_ALERT or
-               states('sensor.familybathroomhumiditychange') | float(0) > HUMIDITY_ALERT }}
+            {{ states('sensor.i_9psl_carbon_dioxide') | float(0) > co2_alert or
+               states('sensor.awair_element_59410_carbon_dioxide') | float(0) > co2_alert or
+               states('sensor.awair_element_59410_score') | float(100) < score_alert or
+               states('sensor.kitchenhumiditychange') | float(0) > humidity_alert }}
       sequence:
         - delay: '00:05:00'
-        - data:
+        - action: notify.persistent_notification
+          data:
             title: MVHR Boost Extended
             message: Levels still elevated (+5 mins).
-          action: notify.persistent_notification
-  - target:
+  - action: switch.turn_off
+    target:
       entity_id: switch.loft_mvhr_monitor_boost
-    action: switch.turn_off
-  - data:
+  - action: notify.persistent_notification
+    data:
       title: MVHR Boost Off
       message: Levels back to normal.
-    action: notify.persistent_notification
-trigger_variables:
-  HUMIDITY_ALERT: 4
-  SCORE_ALERT: 10
-  CO2_ALERT: 1200
-  MVHR_POWER_MIN: 0
-  MVHR_POWER_MAX: 75
-mode: single
-max_exceeded: silent
-
