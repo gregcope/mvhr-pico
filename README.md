@@ -29,7 +29,8 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 * **No Local Logging (Strict Constraint):** Local file logging is entirely prohibited during standard execution to prevent unnecessary write wear on the microcontroller flash storage. Standard built-in `print()` statements are used exclusively for serial debugging. All diagnostics and telemetry are routed live via MQTT to Home Assistant.
 * **Emergency Crash Logging:** Unhandled top-level exceptions are written to disk as `/fatal_crash.log`, transmitted upstream to Home Assistant via MQTT on the next clean boot and then safely deleted to prevent flash wear.
 * **Asynchronous Execution (Strict Constraint):** The firmware must operate entirely within an asynchronous `asyncio` event loop. Blocking synchronous I/O operations are forbidden to prevent freezing the event loop, except during an active OTA download sequence.
-* **OTA Validation and Rollback:** Firmware updates are executed seamlessly via MQTT. To protect the inaccessible hardware, an `ota_pending.flag` is created before downloading new code. The `boot.py` script acts as a gatekeeper; it actively imports and runs the new `main.py`. If this fails or crashes, `boot.py` deletes the corrupted file, restores `main_backup.py` and resets the hardware.
+* **OTA Validation and Rollback:** Firmware updates are executed seamlessly via MQTT. To protect the inaccessible hardware, `/ota_pending.flag` is created before downloading new code and left on disk across the reboot. The `boot.py` script acts as a gatekeeper; if importing or running the new `main.py` raises an exception, `boot.py` restores `main_backup.py`, clears the flag, logs the rollback and resets. Once the new `main.py` completes MQTT discovery and publishes its first diagnostics heartbeat, it deletes `/ota_pending.flag` itself.
+* **Explicit `ugit` Ignore List:** Because `ugit` (`v2.1.0`) replaces `/config.json`'s `ignore` list whenever `ignore=[...]` is passed to `pull_all()` and supports exact path or directory-prefix matching only (no wildcards), `main.py` explicitly excludes all three Home Assistant YAML files, `/.gitignore`, `/ota_pending.flag` and `/fatal_crash.log` alongside documentation and backup files.
 * **Resilient Network Management:** Employs an exponential backoff retry loop coupled with an eight-second hardware watchdog timer and TCP pre-flight check. If Wi-Fi or MQTT communication fails repeatedly, the system safely backs off before triggering a clean hardware reset. Defensive system status prefixes (`nominal -`, `recovered -` and `error -`) provide clear dashboard telemetry.
 * **Sensor Noise Reduction:** Implements a three-sample median filter combined with delta thresholds for temperature, humidity, efficiency and condensation drop to eliminate raw sensor jitter and prevent excessive MQTT state chatter.
 * **Hardware Abstraction for Relays:** Decouples logical switch states from physical relay board requirements, cleanly handling active-high solid-state triggering and separate power supplies.
@@ -56,7 +57,7 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 
 * **`MultiplexerError`:** Raised when I2C writes to the PCA9548A fail. Caught and isolated during channel switching to prevent crashing the main loop.
 * **`SensorReadError`:** Raised when command transmission or data read fails for an individual SHT45 sensor. Increments a failure counter; if failures reach three consecutive attempts, the specific duct availability is published as `offline`.
-* **Boot Exceptions:** Exceptions raised during the initial import and execution of `main.py` are intercepted by `boot.py` to log a `/fatal_crash.log` and trigger the OTA rollback sequence if applicable.
+* **Boot Exceptions:** Exceptions raised during the initial import and execution of `main.py` are intercepted by `boot.py` to log a `/fatal_crash.log` and trigger the OTA rollback sequence if `/ota_pending.flag` is present.
 
 ## Heat Exchanger Efficiency and Condensation Calculations
 
@@ -148,7 +149,7 @@ Rounded to two decimal places. Positive values mean moisture is condensing insid
     "pico_temp": 28.4,
     "rssi": -65,
     "uptime": 3600,
-    "version": "1.9.1",
+    "version": "1.9.2",
     "reconnects": 1,
     "last_reset": "Power On",
     "crash_log": "",
@@ -158,7 +159,7 @@ Rounded to two decimal places. Positive values mean moisture is condensing insid
 
 ## Home Assistant Automations
 
-Three Home Assistant YAML automation files live in this repository. None of these files are copied onto the Pico.
+Three Home Assistant YAML automation files live in this repository. None of these files are needed on the Pico and all three are listed in `main.py`'s `ugit.pull_all()` `ignore` list.
 
 ### 1. `mvhr-trigger.yaml` — MVHR Smart Boost Trigger
 
@@ -206,7 +207,7 @@ Combined standalone informational and diagnostic automation kept separate from b
   * Places the `sensor.loft_mvhr_monitor_intake_temperature` below `16°C` check inside `conditions:` for `low_efficiency` only, preventing warm-weather bypass periods from triggering the shared cooldown without sending an alert.
 * **Notifications and Concurrency:** Sends both `notify.send_message` (`notify.gregs_phone`) and `persistent_notification.create` with `notification_id: '{{ this.entity_id }}_{{ trigger.id }}'` so positive condensation updates never overwrite low-efficiency warnings. Runs in `single` mode.
 * **Dependencies:**
-  * `sensor.loft_mvhr_monitor_condensation_drop`, `sensor.loft_mvhr_monitor_heat_exchanger_efficiency`, `sensor.loft_mvhr_monitor_extract_heat_exchanger_efficiency` and `sensor.loft_mvhr_monitor_intake_temperature` (verify exact entity IDs in Home Assistant after flashing `v1.9.1`)
+  * `sensor.loft_mvhr_monitor_condensation_drop`, `sensor.loft_mvhr_monitor_heat_exchanger_efficiency`, `sensor.loft_mvhr_monitor_extract_heat_exchanger_efficiency` and `sensor.loft_mvhr_monitor_intake_temperature` (verify exact entity IDs in Home Assistant after updating to `v1.9.2`)
   * `switch.tasmota_mvhr` and `sensor.tasmota_mvhr_energy_power`
   * `notify.send_message` targeting `notify.gregs_phone`
   * `persistent_notification.create`
@@ -232,7 +233,7 @@ Combined standalone informational and diagnostic automation kept separate from b
 
 * **Maintenance suppression test:** With `switch.tasmota_mvhr` set to `off` or `unavailable`, open each automation's **Conditions** block in the UI and click **Test** — it should report **Condition did not pass**.
 * **Boost extension test:** After the next real boost run (at `101`W), open **Traces** for `MVHR Smart Boost Trigger` and check the `repeat` step after 15 minutes to confirm `p > MVHR_POWER_MIN` evaluates true while thresholds remain breached.
-* **Efficiency entity check:** After flashing `v1.9.1` via OTA, confirm the four `sensor.loft_mvhr_monitor_*` entities referenced in `mvhr-efficiency-alert.yaml` match the exact entity IDs discovered under the **MVHR Monitor** device in Home Assistant.
+* **Efficiency entity check:** After flashing `v1.9.2` via OTA, confirm the four `sensor.loft_mvhr_monitor_*` entities referenced in `mvhr-efficiency-alert.yaml` match the exact entity IDs discovered under the **MVHR Monitor** device in Home Assistant.
 
 ## Required Files for a New Installation
 
@@ -241,7 +242,7 @@ To set up the MVHR monitor on a fresh device, ensure the following files and pac
 * **`boot.py`**: Headless boot sequence watchdog, OTA validation and rollback manager.
 * **`main.py`**: Core application logic, async loop, hardware drivers and MQTT management.
 * **`secrets.py`**: Local operational credentials.
-* **`ugit.py`**: Handles over-the-air firmware updates.
+* **`ugit.py`**: Handles over-the-air firmware updates (`v2.1.0`).
 * **`umqtt.simple`**: Installed via Thonny's package manager for MQTT communication.
 
 ## Step-by-Step Installation Instructions
@@ -278,7 +279,20 @@ ugit.create_config(
     password="YOUR_WIFI_PASSWORD",
     user="gregcope",
     repository="mvhr-pico",
-    ignore=["/README.md", "/haAlert.yaml", "/mvhr-trigger.yaml", "/mvhr-efficiency-alert.yaml", "/secrets.py", "/secrets_example.py", "/config.json", "/main_backup.py", "/LICENSE", "/.gitignore"]
+    ignore=[
+        "/README.md",
+        "/haAlert.yaml",
+        "/mvhr-trigger.yaml",
+        "/mvhr-efficiency-alert.yaml",
+        "/secrets.py",
+        "/secrets_example.py",
+        "/config.json",
+        "/main_backup.py",
+        "/ota_pending.flag",
+        "/fatal_crash.log",
+        "/LICENSE",
+        "/.gitignore"
+    ]
 )
 ```
 
@@ -307,8 +321,8 @@ ugit.pull_all(isconnected=True)
 
 ```text
 MPY: soft reboot
-boot.py v1.8.1: Starting boot sequence
-boot.py v1.8.1: Environment initialised
+boot.py v1.8.4: Starting boot sequence
+boot.py v1.8.4: Environment initialised
 ```
 
 Once bootstrapped, all future code changes pushed to your repository can be deployed directly by pressing the "Update Firmware" button within Home Assistant.
@@ -323,6 +337,7 @@ The codebase adheres to strict MicroPython design standards:
 
 ## Major Version History
 
+* **v1.9.2:** Added `/haAlert.yaml`, `/mvhr-trigger.yaml`, `/mvhr-efficiency-alert.yaml`, `/.gitignore`, `/ota_pending.flag` and `/fatal_crash.log` to `main.py`'s explicit `ugit.pull_all()` `ignore` list, fixed the OTA rollback handshake so `/ota_pending.flag` persists across reboot until MQTT discovery and the first heartbeat publish succeed and updated README Step 5 sample output to `boot.py v1.8.4`.
 * **v1.9.1:** Added extract-side heat exchanger efficiency (`calculate_mvhr_extract_efficiency()`) and condensation drop (`calculate_absolute_humidity()` and `calculate_condensation_drop()`) with dedicated MQTT discovery sensors (`mvhr_monitor_extract_efficiency` and `mvhr_monitor_condensation`), plus README documentation for `mvhr-efficiency-alert.yaml`.
 * **v1.9.0:** Added on-device heat exchanger thermal efficiency calculation (`calculate_mvhr_efficiency()`) with sub-zero and small-delta guards, dedicated Home Assistant MQTT discovery sensor (`mvhr_monitor_efficiency`) and updated README documentation for `mvhr-trigger.yaml` and `haAlert.yaml`.
 * **v1.8.8:** Previous deployed baseline prior to efficiency telemetry.

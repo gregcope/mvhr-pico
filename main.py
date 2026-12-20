@@ -30,7 +30,7 @@ except ImportError:
     Optional = object
     Tuple = tuple
 
-app_version: str = "1.9.1"
+app_version: str = "1.9.2"
 
 # ==========================================
 # 1. CONFIGURATION
@@ -858,6 +858,7 @@ async def main() -> None:
                         f"homeassistant/sensor/{client_id}_sys/state", sys_data
                     )
 
+                    # Flag OTA so boot.py rolls back if the new main.py fails on startup
                     with open("/ota_pending.flag", "w") as f:
                         f.write("pending")
 
@@ -874,15 +875,22 @@ async def main() -> None:
                         f"homeassistant/sensor/{client_id}_sys/state", sys_data
                     )
 
+                    # Explicit ignore list overrides config.json in ugit v2.1.0
                     ugit.pull_all(
                         isconnected=True,
                         ignore=[
                             "/README.md",
+                            "/haAlert.yaml",
+                            "/mvhr-trigger.yaml",
+                            "/mvhr-efficiency-alert.yaml",
                             "/secrets.py",
                             "/secrets_example.py",
                             "/config.json",
                             "/main_backup.py",
+                            "/ota_pending.flag",
+                            "/fatal_crash.log",
                             "/LICENSE",
+                            "/.gitignore",
                         ],
                     )
 
@@ -918,11 +926,7 @@ async def main() -> None:
                     except OSError:
                         pass
 
-                    try:
-                        os.remove("/ota_pending.flag")
-                    except OSError:
-                        pass
-
+                    # Keep /ota_pending.flag on disk until the new firmware confirms boot
                     system_status = "nominal - ota complete, rebooting"
                     sys_data["status"] = system_status
                     network_controller.publish(
@@ -946,6 +950,7 @@ async def main() -> None:
                     machine.reset()
 
     discovery_sent: bool = False
+    ota_flag_cleared: bool = False
     last_heartbeat_time_secs: float = 0
     last_loop_success_secs: float = time.time()
     last_efficiency: float = -999.0
@@ -1029,6 +1034,14 @@ async def main() -> None:
                         last_crash_log = ""
                     except OSError:
                         pass
+
+                # Clear OTA rollback flag once discovery and first heartbeat succeed
+                if discovery_sent and not ota_flag_cleared:
+                    try:
+                        os.remove("/ota_pending.flag")
+                    except OSError:
+                        pass
+                    ota_flag_cleared = True
 
                 last_published_status = system_status
 
