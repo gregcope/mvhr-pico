@@ -8,7 +8,7 @@ MicroPython firmware designed for a Raspberry Pi Pico 2 W to monitor duct air qu
 mvhr-pico/
 ├── boot.py                     # Headless boot sequence watchdog, OTA validation and rollback manager
 ├── main.py                     # Core application logic, async loop, hardware drivers and MQTT management
-├── mvhr-trigger.yaml           # Home Assistant automation for automated MVHR boost control
+├── mvhr-trigger.yaml           # Home Assistant automations for MVHR boost control
 ├── haAlert.yaml                # Home Assistant watchdog alert for abnormal MVHR power or offline state
 ├── mvhr-efficiency-alert.yaml  # Home Assistant combined alert for condensation recovery and low efficiency
 ├── secrets.py                  # Local operational credentials (git-ignored)
@@ -32,8 +32,8 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 * **OTA Validation and Rollback:** Firmware updates are executed seamlessly via MQTT. To protect the inaccessible hardware, `/ota_pending.flag` is created before downloading new code and left on disk across the reboot. The `boot.py` script acts as a gatekeeper; if importing or running the new `main.py` raises an exception, `boot.py` restores `main_backup.py`, clears the flag, logs the rollback and resets. Once the new `main.py` completes MQTT discovery and publishes its first diagnostics heartbeat, it deletes `/ota_pending.flag` itself. Post-download OTA sleeps use `feed_sleep()` so the eight-second watchdog stays fed.
 * **Explicit `ugit` Ignore List:** Because `ugit` (`v2.1.0`) replaces `/config.json`'s `ignore` list whenever `ignore=[...]` is passed to `pull_all()` and supports exact path or directory-prefix matching only (no wildcards), `main.py` explicitly excludes all three Home Assistant YAML files, `/.gitignore`, `/ota_pending.flag` and `/fatal_crash.log` alongside documentation and backup files.
 * **Resilient Network Management:** Employs an exponential backoff retry loop coupled with an eight-second hardware watchdog timer and TCP pre-flight check. Underlying MQTT sockets are explicitly closed via `_close_client()` on any drop, `maintain_connection()` fails cleanly if publishing `online` fails, `send_discovery()` verifies all 22 publishes succeed and `main()` re-subscribes and re-runs discovery whenever a new `MQTTClient` session connects. Defensive system status prefixes (`nominal -`, `recovered -` and `error -`) provide clear dashboard telemetry.
-* **Sensor Noise Reduction:** Implements a three-sample median filter combined with delta thresholds for temperature, humidity, efficiency and condensation drop to eliminate raw sensor jitter and prevent excessive MQTT state chatter. Derived metrics read live filtered `curr_temp` and `curr_hum` values rather than deadband-lagged `last_temp` and `last_hum` publish trackers.
-* **Hardware Abstraction for Relays:** Decouples logical switch states from physical relay board requirements, cleanly handling active-high solid-state triggering and separate power supplies.
+* **Sensor Noise Reduction:** Implements a three-sample median filter combined with delta thresholds (`0.2°C`, `1.0%` RH, `0.5` percentage points and `0.1` g/m³) measured against the last published value, plus a 300-second heartbeat that forces a full publish. Derived metrics read live filtered `curr_temp` and `curr_hum` values rather than deadband-lagged `last_temp` and `last_hum` publish trackers; note that duct `state` publishes currently update `last_temp`/`last_hum` even if `publish()` returns `False`.
+* **Hardware Abstraction for Relays:** Decouples logical switch states from physical relay board requirements, cleanly handling active-high solid-state triggering and separate power supplies.[cite: 17]
 
 ## Hardware Architecture and Pin Mappings
 
@@ -41,7 +41,7 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 * **I2C Bus Pins:** SCL on GPIO 6, SDA on GPIO 4 (running at 400kHz bus frequency)
 * **Multiplexer:** HW-617 / PCA9548A I2C multiplexer connected to GPIO 10 for hardware reset; address set to `0x70`
 * **Sensors:** Four SHT45 sensors mapped to Intake, Supply, Extract and Exhaust ducts via channel addresses 2 through 5 at address `0x44` (CRC-8 verified via `SHT45.crc8_sht4x()` / `_validate_frame()`, relative humidity clamped to `0.0%`–`100.0%` and integrated heater driven via `SHT45.run_heater()`)
-* **Relay Output:** Pololu Isolated Solid-State Relay powered via VBUS (`5V`) and controlled via GPIO 9 using active-high logic (`1` for ON, `0` for OFF)
+* **Relay Output:** Pololu Isolated Solid-State Relay powered via VBUS (`5V`) and controlled via GPIO 9 using active-high logic (`1` for ON, `0` for OFF)[cite: 17]
 
 ## Agent-Executable Runtime and Timing Specifications
 
@@ -49,20 +49,20 @@ To ensure long-term reliability for inaccessible hardware, it features a remote 
 * **Exponential Backoff Sequence:** Initial backoff is set to `1.0` second, scaling by a multiplier of two on each failure up to a maximum cap of `60.0` seconds.
 * **Failure Threshold:** Reaching 20 consecutive failed connection attempts triggers an automatic hardware reset via `machine.reset()`.
 * **Software Deadlock Guard:** The main loop monitors its own execution; if processing stalls for more than 120 seconds while MQTT is connected, a forced hardware reset is triggered.
-* **Sensor Polling Cycle:** Ten-second interval combined with a two-second poll yield and `0.1`-second delay per channel.
+* **Sensor Polling Cycle:** Two-second async loop yield plus `0.1`-second per-channel delay (`sensor_interval_secs = 10` is defined in config but not enforced in the `v1.9.4` loop), with a 300-second heartbeat.
 * **Efficiency Thresholds:** Minimum absolute temperature difference (`|extract - intake|`) of `2.0°C` for both supply-side and extract-side efficiency; MQTT publish delta threshold of `0.5` percentage points.
-* **Condensation Threshold:** MQTT publish delta threshold of `0.1` g/m³ (values rounded to two decimal places).
+* **Condensation Threshold:** MQTT publish delta threshold of `0.1` g/m³ (values rounded to two decimal places).[cite: 17]
 
 ## Error Handling and Exception Paths
 
 * **`MultiplexerError`:** Raised when I2C writes to the PCA9548A fail. Caught and isolated during channel switching to prevent crashing the main loop.
 * **`SensorReadError`:** Raised when command transmission, data read, six-byte frame length or CRC-8 checksum validation fails for an individual SHT45 sensor (logged to serial). Increments a failure counter; if failures reach three consecutive attempts, the specific duct availability is published as `offline`.
 * **MQTT Reconnect and Subscribe Errors:** Failures in `publish()`, `check_messages()`, `subscribe()` or `maintain_connection()` explicitly close the underlying socket via `_close_client()` and reset session discovery so Boost and OTA subscriptions are restored on the next successful connect.
-* **Boot Exceptions:** Exceptions raised during the initial import and execution of `main.py` are intercepted by `boot.py` to log a `/fatal_crash.log` and trigger the OTA rollback sequence if `/ota_pending.flag` is present.
+* **Boot Exceptions:** Exceptions raised during the initial import and execution of `main.py` are intercepted by `boot.py` to log a `/fatal_crash.log` and trigger the OTA rollback sequence if `/ota_pending.flag` is present.[cite: 17]
 
 ## Heat Exchanger Efficiency and Condensation Calculations
 
-The Pico calculates three derived performance metrics directly in `main.py` using live filtered `curr_temp` and `curr_hum` values (not deadband-lagged MQTT publish values) and publishes them to Home Assistant via MQTT discovery without requiring an airflow sensor or kWh metering.
+The Pico calculates three derived performance metrics directly in `main.py` using live filtered `curr_temp` and `curr_hum` values (not deadband-lagged MQTT publish values) and publishes them to Home Assistant via MQTT discovery without requiring an airflow sensor or kWh metering.[cite: 17]
 
 ### 1. Supply-Side Efficiency (`calculate_mvhr_efficiency()`)
 
@@ -70,7 +70,7 @@ The Pico calculates three derived performance metrics directly in `main.py` usin
 efficiency (%) = ((supply - intake) / (extract - intake)) * 100
 ```
 
-Rounded to one decimal place using filtered Intake (channel 2), Supply (channel 3) and Extract (channel 4) temperatures. This matches the standard sensible temperature efficiency formula and serves as a long-term baseline rather than a direct match to peak laboratory claims (for example, a manufacturer's 92% headline average), because fan motor waste heat, airflow imbalance and condensation warming all lift apparent supply efficiency in a real installation. Exhaust (channel 5) is not used here, so an Exhaust sensor fault does not mark supply efficiency unavailable.
+Rounded to one decimal place using filtered Intake (channel 2), Supply (channel 3) and Extract (channel 4) temperatures. This matches the standard sensible temperature efficiency formula and serves as a long-term baseline rather than a direct match to peak laboratory claims (for example, a manufacturer's 92% headline average), because fan motor waste heat, airflow imbalance and condensation warming all lift apparent supply efficiency in a real installation. Exhaust (channel 5) is not used here, so an Exhaust sensor fault does not mark supply efficiency unavailable.[cite: 17]
 
 ### 2. Extract-Side Efficiency (`calculate_mvhr_extract_efficiency()`)
 
@@ -78,7 +78,7 @@ Rounded to one decimal place using filtered Intake (channel 2), Supply (channel 
 extract_efficiency (%) = ((extract - exhaust) / (extract - intake)) * 100
 ```
 
-Rounded to one decimal place using filtered Intake (channel 2), Extract (channel 4) and Exhaust (channel 5) temperatures. In dry, balanced operation it tracks supply-side efficiency closely; if supply efficiency sits consistently higher than extract efficiency, that points to condensation warming, fan heat gain or airflow imbalance.
+Rounded to one decimal place using filtered Intake (channel 2), Extract (channel 4) and Exhaust (channel 5) temperatures. In dry, balanced operation it tracks supply-side efficiency closely; if supply efficiency sits consistently higher than extract efficiency, that points to condensation warming, fan heat gain or airflow imbalance.[cite: 17]
 
 ### 3. Condensation Drop (`calculate_absolute_humidity()` and `calculate_condensation_drop()`)
 
@@ -90,7 +90,7 @@ AH_exhaust_adj = AH_exhaust * ((273.15 + T_exhaust) / (273.15 + T_extract))
 condensation_drop (g/m³) = AH_extract - AH_exhaust_adj
 ```
 
-Rounded to two decimal places. Positive values mean moisture is condensing inside the heat exchanger core and releasing bonus latent heat. Supply-side enthalpy efficiency and kWh recovery are intentionally omitted because a standard non-ERV core drains condensate away rather than returning water vapour to supply air, and no airflow sensor is fitted.
+Rounded to two decimal places. Positive values mean moisture is condensing inside the heat exchanger core and releasing bonus latent heat. Supply-side enthalpy efficiency and kWh recovery are intentionally omitted because a standard non-ERV core drains condensate away rather than returning water vapour to supply air, and no airflow sensor is fitted.[cite: 17]
 
 ### Edge Cases Handled and Known Caveats
 
@@ -102,7 +102,7 @@ Rounded to two decimal places. Positive values mean moisture is condensing insid
 * **Missing or sentinel values:** Each metric publishes `offline` unless all of its required duct sensors are `online` and none hold the `-999.0` startup sentinel. Condensation drop also rejects temperatures at or below `-243.5°C` and negative relative humidity values.
 * **Negative condensation drop and damp Exhaust sensors:** Slightly negative `condensation_drop` values can still occur from minor sensor noise or drift when the Exhaust sensor sits near 100% RH during heavy condensation. `device_class` is intentionally omitted on the Condensation Drop discovery payload (while retaining `unit_of_measurement: "g/m³"` and `state_class: "measurement"`) so Home Assistant records long-term statistics cleanly without rejecting negative deltas.
 * **MVHR powered off or in maintenance:** Because the Pico remains powered during maintenance, derived metrics reflect stagnant duct air when the unit is off. Ignore or filter them in dashboards and alerts whenever `switch.tasmota_mvhr` is not `on`.
-* **Polling skew and airflow imbalance:** Channels are read sequentially and assume balanced airflow without accounting for latent moisture energy in the temperature ratios. Short-lived spikes can occur during sudden boost or humidity transitions.
+* **Polling skew and airflow imbalance:** Channels are read sequentially and assume balanced airflow without accounting for latent moisture energy in the temperature ratios. Short-lived spikes can occur during sudden boost or humidity transitions.[cite: 17]
 
 ## MQTT Discovery and Data Contracts
 
@@ -160,26 +160,19 @@ Rounded to two decimal places. Positive values mean moisture is condensing insid
     "crash_log": "",
     "status": "nominal - mainloop"
   }
-  ```
+  ```[cite: 17]
 
 ## Home Assistant Automations
 
-Three Home Assistant YAML automation files live in this repository. None of these files are needed on the Pico and all three are listed in `main.py`'s `ugit.pull_all()` `ignore` list.
+Three Home Assistant YAML automation areas are documented here. None of these files are needed on the Pico and all three are listed in `main.py`'s `ugit.pull_all()` `ignore` list.[cite: 17]
 
-### 1. `mvhr-trigger.yaml` — MVHR Smart Boost Trigger
+### 1. `mvhr-trigger.yaml` — MVHR Boost Automations (Split Shower & Air Quality)
 
-Automatically activates the MVHR boost relay in response to rapid indoor humidity rises, elevated carbon dioxide levels or degraded air quality scores, while staying silent during maintenance.
+Boost control is split into two automations so CO2/air-score events do not contend with bathroom showers, and blended core extract RH does not mask damp rooms:
 
-* **Threshold `trigger_variables`:** `HUMIDITY_ALERT: 4`, `SCORE_ALERT: 10`, `CO2_ALERT: 1200`, `MVHR_POWER_MIN: 0` and `MVHR_POWER_MAX: 75`.
-* **Entry Conditions:** Requires `switch.tasmota_mvhr` to be `'on'` and `sensor.tasmota_mvhr_energy_power` to be strictly above `0`W and at or below `75`W (blocking triggers when off, unavailable or already stuck in boost).
-* **Initial Run and Dynamic Extension:** Turns on `switch.loft_mvhr_monitor_boost`, sends a persistent notification with the triggering reading and holds boost for 15 minutes. After 15 minutes, a `repeat while` loop extends boost in five-minute steps while `switch.tasmota_mvhr` stays `'on'`, power remains above `0`W (the `75`W upper cap is removed inside the loop because boost draws `101`W) and any air quality or humidity reading stays outside threshold.
-* **Deactivation and Concurrency:** Turns off `switch.loft_mvhr_monitor_boost` and sends a completion notification. Runs in `single` mode with `max_exceeded: silent`.
-* **Dependencies:**
-  * `switch.loft_mvhr_monitor_boost` (exposed by this firmware via MQTT discovery)
-  * `switch.tasmota_mvhr` and `sensor.tasmota_mvhr_energy_power` (Tasmota power-monitoring plug)
-  * `sensor.kitchenhumiditychange`, `sensor.ensuitebathroomhumiditychange` and `sensor.familybathroomhumiditychange` (rate-of-change humidity helpers)
-  * `sensor.awair_element_59410_score`, `sensor.awair_element_59410_carbon_dioxide` and `sensor.i_9psl_carbon_dioxide`
-  * `notify.persistent_notification`
+* **MVHR Shower Boost:** Triggered by `sensor.ensuitebathroomhumiditychange` or `sensor.familybathroomhumiditychange` above `4` %/min, or when `sensor.xiamo_4_humidity` sits more than `10` percentage points above the median of drier indoor sensors (`i_9psl`, `xiamo_2` and `awair_element_59410_humidity`). Holds for 15 minutes, then extends in five-minute steps while rate or delta remains breached, up to a hard extension cap (`max_extensions: 6`, i.e. 45 minutes total) to prevent damp-weather lock-on.
+* **MVHR Air Quality Boost:** Triggered by `sensor.kitchenhumiditychange` (`> 4` %/min), `sensor.awair_element_59410_score` (`< 10`), `sensor.i_9psl_carbon_dioxide` (`> 1200` ppm) or `sensor.awair_element_59410_carbon_dioxide` (`> 1200` ppm). Holds for 15 minutes and extends while thresholds remain breached.
+* **Shared Guards & Concurrency:** Both require `switch.tasmota_mvhr` `'on'` and `sensor.tasmota_mvhr_energy_power` strictly above `0` W (and `<= 75` W on entry, removed inside the loop because boost draws ~101–103 W). Both run in `single` mode with `max_exceeded: silent`.
 
 ### 2. `haAlert.yaml` — Alert: MVHR power = 0W or > 75W or offline
 
@@ -195,27 +188,27 @@ Watchdog alert notifying both phone and Home Assistant UI if the MVHR unit drops
 * **Dependencies:**
   * `switch.tasmota_mvhr` and `sensor.tasmota_mvhr_energy_power`
   * `notify.send_message` targeting `notify.gregs_phone`
-  * `persistent_notification.create`
+  * `persistent_notification.create`[cite: 17]
 
 ### 3. `mvhr-efficiency-alert.yaml` — MVHR Efficiency & Condensation Alerts
 
-Combined standalone informational and diagnostic automation kept separate from boost control and power-loss alerting. Reports sustained latent heat recovery during condensation and warns when supply efficiency drops in cold weather alongside live power draw.
+Combined standalone informational and diagnostic automation kept separate from boost control and power-loss alerting. Reports sustained latent heat recovery during condensation and warns when supply efficiency drops in cold weather alongside live power draw.[cite: 17]
 
-* **Threshold `trigger_variables`:** `cond_min_gm3: 0.5`, `hold_mins: 15`, `eff_min_pct: 70`, `hold_hours: 2`, `max_intake_c: 16` and `cooldown_secs: 43200` (12 hours). Tune starter thresholds against your measured winter baseline.
+* **Threshold `trigger_variables`:** `cond_min_gm3: 0.5`, `hold_mins: 15`, `eff_min_pct: 70`, `hold_hours: 2`, `max_intake_c: 16` and `cooldown_secs: 43200` (12 hours). Tune starter thresholds against your measured winter baseline.[cite: 17]
 * **Triggers:**
   * `condensing`: `sensor.loft_mvhr_monitor_condensation_drop` above `0.5` g/m³ for 15 minutes (positive update reporting active latent heat recovery alongside supply and extract efficiency).
-  * `low_efficiency`: `sensor.loft_mvhr_monitor_heat_exchanger_efficiency` below `70`% for two hours (diagnostic alert reporting supply efficiency, extract efficiency and live power draw to check filters, bypass valve or airflow balance).
+  * `low_efficiency`: `sensor.loft_mvhr_monitor_heat_exchanger_efficiency` below `70`% for two hours (diagnostic alert reporting supply efficiency, extract efficiency and live power draw to check filters, bypass valve or airflow balance).[cite: 17]
 * **Conditions and Trade-offs:**
-  * Blocks restart artefacts via a `trigger.from_state` guard rejecting `none`, `unknown` and `unavailable`.
+  * Removed the `trigger.from_state` guard after `trace.json` showed it suppressed a valid 37-minute condensation run following an `unavailable` to `2.92` g/m³ recovery; rely on `switch.tasmota_mvhr`, power `> 0` W and the 12-hour `cooldown_secs` window instead.
   * Requires `switch.tasmota_mvhr` state `'on'` and `sensor.tasmota_mvhr_energy_power` above `0`W.
   * Enforces a shared 12-hour cooldown via `this.attributes.last_triggered`, so either trigger firing suppresses the other for 12 hours without requiring a separate helper.
-  * Places the `sensor.loft_mvhr_monitor_intake_temperature` below `16°C` check inside `conditions:` for `low_efficiency` only, preventing warm-weather bypass periods from triggering the shared cooldown without sending an alert.
-* **Notifications and Concurrency:** Sends both `notify.send_message` (`notify.gregs_phone`) and `persistent_notification.create` with `notification_id: '{{ this.entity_id }}_{{ trigger.id }}'` so positive condensation updates never overwrite low-efficiency warnings. Runs in `single` mode.
+  * Places the `sensor.loft_mvhr_monitor_intake_temperature` below `16°C` check inside `conditions:` for `low_efficiency` only, preventing warm-weather bypass periods from triggering the shared cooldown without sending an alert.[cite: 17]
+* **Notifications and Concurrency:** Sends both `notify.send_message` (`notify.gregs_phone`) and `persistent_notification.create` with `notification_id: '{{ this.entity_id }}_{{ trigger.id }}'` so positive condensation updates never overwrite low-efficiency warnings. Runs in `single` mode.[cite: 17]
 * **Dependencies:**
-  * `sensor.loft_mvhr_monitor_condensation_drop`, `sensor.loft_mvhr_monitor_heat_exchanger_efficiency`, `sensor.loft_mvhr_monitor_extract_heat_exchanger_efficiency` and `sensor.loft_mvhr_monitor_intake_temperature` (verify exact entity IDs in Home Assistant after updating to `v1.9.3`)
+  * `sensor.loft_mvhr_monitor_condensation_drop`, `sensor.loft_mvhr_monitor_heat_exchanger_efficiency`, `sensor.loft_mvhr_monitor_extract_heat_exchanger_efficiency` and `sensor.loft_mvhr_monitor_intake_temperature` (verify exact entity IDs in Home Assistant after updating to `v1.9.4`)
   * `switch.tasmota_mvhr` and `sensor.tasmota_mvhr_energy_power`
   * `notify.send_message` targeting `notify.gregs_phone`
-  * `persistent_notification.create`
+  * `persistent_notification.create`[cite: 17]
 
 ### Installing the YAML Automations in Home Assistant
 
@@ -223,9 +216,9 @@ Combined standalone informational and diagnostic automation kept separate from b
 
 1. Open **Settings > Automations & scenes** and click **Create automation > Create new automation**.
 2. Click the three-dot menu (`⋮`) in the top-right corner and select **Edit in YAML**.
-3. Delete the placeholder text and paste the full contents of `mvhr-trigger.yaml`.
+3. Delete the placeholder text and paste the full contents of the automation YAML (`MVHR Shower Boost` and `MVHR Air Quality Boost`).
 4. Update any entity IDs (such as `switch.loft_mvhr_monitor_boost`, `switch.tasmota_mvhr` or `notify.gregs_phone`) to match your instance if different.
-5. Click **Save** and confirm the automation name appears as **MVHR Smart Boost Trigger**.
+5. Click **Save** and confirm each automation name appears cleanly.
 6. Repeat steps one through five for `haAlert.yaml` (**Alert: MVHR power = 0W or > 75W or offline**) and `mvhr-efficiency-alert.yaml` (**MVHR Efficiency & Condensation Alerts**). Fix any YAML indentation errors flagged by the editor before saving.
 
 #### Option B: Editing `automations.yaml` Directly
@@ -237,8 +230,8 @@ Combined standalone informational and diagnostic automation kept separate from b
 #### Post-Install Verification
 
 * **Maintenance suppression test:** With `switch.tasmota_mvhr` set to `off` or `unavailable`, open each automation's **Conditions** block in the UI and click **Test** — it should report **Condition did not pass**.
-* **Boost extension test:** After the next real boost run (at `101`W), open **Traces** for `MVHR Smart Boost Trigger` and check the `repeat` step after 15 minutes to confirm `p > MVHR_POWER_MIN` evaluates true while thresholds remain breached.
-* **Efficiency entity check:** After flashing `v1.9.3` via OTA, confirm the four `sensor.loft_mvhr_monitor_*` entities referenced in `mvhr-efficiency-alert.yaml` match the exact entity IDs discovered under the **MVHR Monitor** device in Home Assistant.
+* **Boost extension test:** After the next real boost run (at ~101–103 W), open **Traces** for the boost automation and check the `repeat` step after 15 minutes to confirm `p > mvhr_power_min` and `repeat.index <= max_extensions` evaluate true while thresholds remain breached.
+* **Efficiency entity check:** After flashing `v1.9.4` via OTA, confirm the four `sensor.loft_mvhr_monitor_*` entities referenced in `mvhr-efficiency-alert.yaml` match the exact entity IDs discovered under the **MVHR Monitor** device in Home Assistant.
 
 ## Required Files for a New Installation
 
@@ -248,19 +241,19 @@ To set up the MVHR monitor on a fresh device, ensure the following files and pac
 * **`main.py`**: Core application logic, async loop, hardware drivers and MQTT management.
 * **`secrets.py`**: Local operational credentials.
 * **`ugit.py`**: Handles over-the-air firmware updates (`v2.1.0`).
-* **`umqtt.simple`**: Installed via Thonny's package manager for MQTT communication.
+* **`umqtt.simple`**: Installed via Thonny's package manager for MQTT communication.[cite: 17]
 
 ## Step-by-Step Installation Instructions
 
 ### Step 1: Install MicroPython Firmware
 1. Download the official MicroPython UF2 firmware image for the **Raspberry Pi Pico 2 W**.
 2. Hold down the **BOOTSEL** button on your Pico 2 W and plug it into your computer via USB. It will mount as a mass storage drive named `RPI-RP2`.
-3. Drag and drop the downloaded `.uf2` file onto the `RPI-RP2` drive. The Pico will flash the firmware and reboot automatically.
+3. Drag and drop the downloaded `.uf2` file onto the `RPI-RP2` drive. The Pico will flash the firmware and reboot automatically.[cite: 17]
 
 ### Step 2: Install Required Libraries via Thonny
 1. Open Thonny and ensure your interpreter is set to **MicroPython (Raspberry Pi Pico)**.
 2. Go to **Tools > Manage packages...**.
-3. Search for `micropython-umqtt.simple` and install it directly to your device.
+3. Search for `micropython-umqtt.simple` and install it directly to your device.[cite: 17]
 
 ### Step 3: Create and Copy `secrets.py`
 Create a file named `secrets.py` on your computer with your local network credentials and save it to the root of the Pico:
@@ -271,7 +264,7 @@ wifiPassword = "YOUR_WIFI_PASSWORD"
 mqttBroker = "YOUR_HA_MQTT_IP_OR_HOST"
 mqttUser = "mqtt_username"
 mqttPassword = "mqtt_password"
-```
+```[cite: 17]
 
 ### Step 4: Configure and Bootstrap `ugit.py`
 1. Ensure `ugit.py` is saved in the root of your Pico.
@@ -318,7 +311,7 @@ while not wlan.isconnected():
 
 print("Wi-Fi Connected!")
 ugit.pull_all(isconnected=True)
-```
+```[cite: 17]
 
 ### Step 5: Final Verification and Boot
 1. Press `Ctrl+D` in the Thonny REPL to perform a soft reset.
@@ -330,7 +323,7 @@ boot.py v1.8.4: Starting boot sequence
 boot.py v1.8.4: Environment initialised
 ```
 
-Once bootstrapped, all future code changes pushed to your repository can be deployed directly by pressing the "Update Firmware" button within Home Assistant.
+Once bootstrapped, all future code changes pushed to your repository can be deployed directly by pressing the "Update Firmware" button within Home Assistant.[cite: 17]
 
 ## Code Style and Standards
 
@@ -338,7 +331,7 @@ The codebase adheres to strict MicroPython design standards:
 
 * **PEP8 & Formatting:** Strict adherence to `snake_case` variable naming and clean code structure.
 * **Static Type Hints:** Fully typed functions and methods across all modules to assist static analysis and agent comprehension.
-* **Modular Design:** Clear separation of concerns encapsulated within dedicated classes (`NetworkManager`, `I2CMultiplexer` and `SHT45`).
+* **Modular Design:** Clear separation of concerns encapsulated within dedicated classes (`NetworkManager`, `I2CMultiplexer` and `SHT45`).[cite: 17]
 
 ## Major Version History
 
@@ -350,4 +343,4 @@ The codebase adheres to strict MicroPython design standards:
 * **v1.8.8:** Previous deployed baseline prior to efficiency telemetry.
 * **v1.8.1:** Removed `logging` module dependencies, introduced software deadlock guards, socket timeouts and improved `boot.py` with explicit module execution and `/fatal_crash.log` captures.
 * **v1.8.0:** Integrated robust MQTT fixes: bumped versions in `main.py` and `boot.py`, implemented defensive status prefixes (`nominal -`, `error -`), resolved HA duplicate entity IDs by appending device serials and added syntax error pre-check validation in `boot.py`.
-* **v1.7.0:** OTA bump.
+* **v1.7.0:** OTA bump.[cite: 17]
