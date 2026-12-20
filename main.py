@@ -5,6 +5,7 @@ Running on a Raspberry Pi Pico 2 W with HW-617 multiplexer and SHT45 sensors.
 
 import asyncio
 import json
+import math
 import os
 import time
 import sys
@@ -29,7 +30,7 @@ except ImportError:
     Optional = object
     Tuple = tuple
 
-app_version: str = "1.8.8"
+app_version: str = "1.9.1"
 
 # ==========================================
 # 1. CONFIGURATION
@@ -39,6 +40,9 @@ sensor_interval_secs: int = 10
 heartbeat_interval_secs: int = 300
 sensor_change_threshold_t: float = 0.2  # Degrees Celsius
 sensor_change_threshold_h: float = 1.0  # Percentage Relative Humidity
+efficiency_min_delta_c: float = 2.0  # Minimum |extract - intake| delta in °C
+efficiency_change_threshold_pct: float = 0.5  # Percentage points
+condensation_change_threshold_gm3: float = 0.1  # g/m³ change threshold
 
 # Hardware and Network Timing
 watchdog_timeout_ms: int = 8000
@@ -174,6 +178,129 @@ def get_rssi() -> int:
         return -99
 
 
+def calculate_mvhr_efficiency(
+    supply_temp: Optional[float],
+    extract_temp: Optional[float],
+    intake_temp: Optional[float],
+    min_delta_c: float = efficiency_min_delta_c,
+) -> Optional[float]:
+    """Calculate MVHR heat exchanger thermal efficiency as a percentage.
+
+    Handles sub-zero intake temperatures natively and guards against
+    divide-by-zero and noise amplification when extract and intake are close.
+    """
+    # Check explicitly for None so a reading of 0.0°C is treated as valid
+    if supply_temp is None or extract_temp is None or intake_temp is None:
+        return None
+
+    # Ignore uninitialised startup sentinel values
+    if (
+        supply_temp == -999.0
+        or extract_temp == -999.0
+        or intake_temp == -999.0
+    ):
+        return None
+
+    # Compute temperature difference between extract and outside intake air
+    temp_delta: float = extract_temp - intake_temp
+
+    # Return None if absolute delta is too small (covers heating and cooling)
+    if abs(temp_delta) < min_delta_c:
+        return None
+
+    # Compute sensible supply temperature efficiency rounded to one decimal place
+    efficiency: float = ((supply_temp - intake_temp) / temp_delta) * 100.0
+    return round(efficiency, 1)
+
+
+def calculate_mvhr_extract_efficiency(
+    extract_temp: Optional[float],
+    exhaust_temp: Optional[float],
+    intake_temp: Optional[float],
+    min_delta_c: float = efficiency_min_delta_c,
+) -> Optional[float]:
+    """Calculate extract-side heat exchanger efficiency as a percentage.
+
+    Mirrors supply efficiency using the exhaust duct temperature to help
+    spot condensation warming, fan heat gain or airflow imbalance.
+    """
+    # Check explicitly for None so zero degrees is treated as a valid reading
+    if extract_temp is None or exhaust_temp is None or intake_temp is None:
+        return None
+
+    # Ignore uninitialised startup sentinel values
+    if (
+        extract_temp == -999.0
+        or exhaust_temp == -999.0
+        or intake_temp == -999.0
+    ):
+        return None
+
+    # Compute temperature difference between extract and outside intake air
+    temp_delta: float = extract_temp - intake_temp
+
+    # Guard against division by zero and noise amplification on tiny deltas
+    if abs(temp_delta) < min_delta_c:
+        return None
+
+    # Compute extract-side sensible efficiency rounded to one decimal place
+    extract_eff: float = ((extract_temp - exhaust_temp) / temp_delta) * 100.0
+    return round(extract_eff, 1)
+
+
+def calculate_absolute_humidity(
+    temp_c: Optional[float], rel_hum: Optional[float]
+) -> Optional[float]:
+    """Convert temperature (°C) and relative humidity (%) to g/m³.
+
+    Uses the Magnus-Tetens saturation vapour pressure approximation
+    combined with the ideal gas law.
+    """
+    # Return None if either sensor input is missing
+    if temp_c is None or rel_hum is None:
+        return None
+
+    # Ignore startup sentinel values and impossible physical ranges
+    if temp_c == -999.0 or rel_hum == -999.0:
+        return None
+    if temp_c <= -243.5 or rel_hum < 0.0:
+        return None
+
+    # Saturation vapour pressure in hPa using Magnus-Tetens constants
+    sat_vapour_hpa: float = 6.112 * math.exp(
+        (17.67 * temp_c) / (temp_c + 243.5)
+    )
+    # Absolute humidity in grams of water vapour per cubic metre of air
+    return (sat_vapour_hpa * rel_hum * 2.1674) / (273.15 + temp_c)
+
+
+def calculate_condensation_drop(
+    extract_temp: Optional[float],
+    extract_hum: Optional[float],
+    exhaust_temp: Optional[float],
+    exhaust_hum: Optional[float],
+) -> Optional[float]:
+    """Calculate moisture removed inside the core (AH_extract - AH_exhaust).
+
+    Positive values (g/m³) indicate active condensation releasing latent heat.
+    Slightly negative values can occur from sensor noise or damp exhaust drift.
+    """
+    # Compute absolute humidity for both extract and exhaust ducts
+    ah_extract: Optional[float] = calculate_absolute_humidity(
+        extract_temp, extract_hum
+    )
+    ah_exhaust: Optional[float] = calculate_absolute_humidity(
+        exhaust_temp, exhaust_hum
+    )
+
+    # Return None if either duct calculation could not be completed
+    if ah_extract is None or ah_exhaust is None:
+        return None
+
+    # Round moisture drop to two decimal places for smooth threshold detection
+    return round(ah_extract - ah_exhaust, 2)
+
+
 for i in range(10, 0, -1):
     onboard_led.toggle()
     time.sleep(0.2)
@@ -256,7 +383,7 @@ async def flash_led(led_pin: machine.Pin) -> None:
 # 2. THE NETWORK MANAGER
 # ==========================================
 class NetworkManager:
-    """Manages WiFi connectivity, MQTT communication, exponential backoff, and discovery payloads."""
+    """Manages WiFi connectivity, MQTT communication, exponential backoff and discovery payloads."""
 
     def __init__(
         self, client_id: str, broker: str, user: str, password: str
@@ -283,6 +410,24 @@ class NetworkManager:
         self.ota_cmd_topic: str = (
             f"homeassistant/button/{self.client_id}_ota/set"
         )
+        self.efficiency_state_topic: str = (
+            f"homeassistant/sensor/{self.client_id}_efficiency/state"
+        )
+        self.efficiency_avail_topic: str = (
+            f"homeassistant/sensor/{self.client_id}_efficiency/availability"
+        )
+        self.extract_efficiency_state_topic: str = (
+            f"homeassistant/sensor/{self.client_id}_extract_efficiency/state"
+        )
+        self.extract_efficiency_avail_topic: str = (
+            f"homeassistant/sensor/{self.client_id}_extract_efficiency/availability"
+        )
+        self.condensation_state_topic: str = (
+            f"homeassistant/sensor/{self.client_id}_condensation/state"
+        )
+        self.condensation_avail_topic: str = (
+            f"homeassistant/sensor/{self.client_id}_condensation/availability"
+        )
 
     def _parse_oserror(self, err: Exception) -> str:
         """Map OS exception codes to human readable disconnection reasons."""
@@ -296,7 +441,7 @@ class NetworkManager:
                 return "No Route to Host"
             elif err_code == 32:
                 return "Broken Pipe"
-            elif err_code == -1: 
+            elif err_code == -1:
                 return "Socket Connect Failed"
             else:
                 return f"OSError {err_code}"
@@ -313,7 +458,7 @@ class NetworkManager:
 
         if not system_status.startswith("recovered"):
             system_status = "nominal - connecting wifi"
-            
+
         if not wlan.isconnected():
             wlan.connect(secrets.wifiSsid, secrets.wifiPassword)
             for _ in range(10):
@@ -322,7 +467,7 @@ class NetworkManager:
                 if watchdog is not None:
                     watchdog.feed()
                 await asyncio.sleep(1)
-            
+
             if not wlan.isconnected():
                 self.last_disconnect_reason = "WiFi association timeout"
 
@@ -330,7 +475,7 @@ class NetworkManager:
             try:
                 if not system_status.startswith("recovered"):
                     system_status = "nominal - connecting mqtt"
-                    
+
                 unique_id: str = self.client_id + "_" + device_serial
                 self.client = MQTTClient(
                     unique_id,
@@ -348,13 +493,17 @@ class NetworkManager:
                     lwt_topic_bytes, b"offline", retain=True
                 )
 
-                pre_sock: socket.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                pre_sock: socket.socket = socket.socket(
+                    socket.AF_INET, socket.SOCK_STREAM
+                )
                 pre_sock.settimeout(5.0)
                 try:
                     addr: Tuple = socket.getaddrinfo(self.broker, 1883)[0][-1]
                     pre_sock.connect(addr)
                 except OSError as pre_flight_err:
-                    self.last_disconnect_reason = f"Pre-flight: {self._parse_oserror(pre_flight_err)}"
+                    self.last_disconnect_reason = (
+                        f"Pre-flight: {self._parse_oserror(pre_flight_err)}"
+                    )
                     raise MQTTException(
                         "Broker unreachable during TCP pre-flight check"
                     ) from pre_flight_err
@@ -363,7 +512,10 @@ class NetworkManager:
 
                 self.client.connect()
 
-                if hasattr(self.client, "sock") and self.client.sock is not None:
+                if (
+                    hasattr(self.client, "sock")
+                    and self.client.sock is not None
+                ):
                     self.client.sock.settimeout(5.0)
 
                 self.publish(self.master_avail_topic, "online", retain=True)
@@ -371,7 +523,7 @@ class NetworkManager:
                 self.reconnects += 1
                 self.failed_attempts = 0
                 self.current_backoff = initial_backoff_secs
-                
+
                 if self.last_disconnect_reason:
                     # Overload the global last_reset_reason with the disconnect cause
                     last_reset_reason = self.last_disconnect_reason
@@ -379,11 +531,13 @@ class NetworkManager:
                     self.last_disconnect_reason = ""
                 else:
                     system_status = "nominal - mainloop"
-                    
+
                 return True
             except (OSError, MQTTException) as err:
                 if not self.last_disconnect_reason:
-                    self.last_disconnect_reason = f"Connect: {self._parse_oserror(err)}"
+                    self.last_disconnect_reason = (
+                        f"Connect: {self._parse_oserror(err)}"
+                    )
                 print(f"MQTT connection failed: {err}")
                 self.client = None
 
@@ -427,8 +581,12 @@ class NetworkManager:
             self.client.publish(t_bytes, p_bytes, retain=retain)
             return True
         except (OSError, MQTTException) as err:
-            self.last_disconnect_reason = f"Publish Drop: {self._parse_oserror(err)}"
-            print(f"MQTT publish error to {topic}: {self.last_disconnect_reason}")
+            self.last_disconnect_reason = (
+                f"Publish Drop: {self._parse_oserror(err)}"
+            )
+            print(
+                f"MQTT publish error to {topic}: {self.last_disconnect_reason}"
+            )
             self.client = None
             return False
 
@@ -438,7 +596,9 @@ class NetworkManager:
             try:
                 self.client.check_msg()
             except (OSError, MQTTException) as err:
-                self.last_disconnect_reason = f"Receive Drop: {self._parse_oserror(err)}"
+                self.last_disconnect_reason = (
+                    f"Receive Drop: {self._parse_oserror(err)}"
+                )
                 print(f"MQTT check_msg error: {self.last_disconnect_reason}")
                 self.client = None
 
@@ -492,7 +652,9 @@ class NetworkManager:
                     key_suffix: str = (
                         "T" if measure_type == "temperature" else "H"
                     )
-                    config_topic: str = f"homeassistant/sensor/{self.client_id}_{duct_id}_{key_suffix}/config"
+                    config_topic: str = (
+                        f"homeassistant/sensor/{self.client_id}_{duct_id}_{key_suffix}/config"
+                    )
                     payload: Dict[str, Any] = {
                         "name": f"{duct_name} {'Temperature' if measure_type == 'temperature' else 'Humidity'}",
                         "unique_id": f"{self.client_id}_{device_serial}_{duct_id}_{key_suffix}",
@@ -513,9 +675,84 @@ class NetworkManager:
                     self.publish(config_topic, payload)
                     time.sleep(0.1)
 
+            # Register Heat Exchanger Efficiency Sensor (supply side)
+            eff_config_topic: str = (
+                f"homeassistant/sensor/{self.client_id}_efficiency/config"
+            )
+            eff_payload: Dict[str, Any] = {
+                "name": "Heat Exchanger Efficiency",
+                "unique_id": f"{self.client_id}_{device_serial}_efficiency",
+                "state_topic": self.efficiency_state_topic,
+                "availability": [
+                    {"topic": self.master_avail_topic},
+                    {"topic": self.efficiency_avail_topic},
+                ],
+                "availability_mode": "all",
+                "value_template": "{{ value_json.efficiency }}",
+                "unit_of_measurement": "%",
+                "state_class": "measurement",
+                "device": device_info,
+            }
+            self.publish(eff_config_topic, eff_payload)
+            time.sleep(0.1)
+
+            # Register Extract Heat Exchanger Efficiency Sensor
+            ext_eff_config_topic: str = (
+                f"homeassistant/sensor/{self.client_id}_extract_efficiency/config"
+            )
+            ext_eff_payload: Dict[str, Any] = {
+                "name": "Extract Heat Exchanger Efficiency",
+                "unique_id": f"{self.client_id}_{device_serial}_extract_efficiency",
+                "state_topic": self.extract_efficiency_state_topic,
+                "availability": [
+                    {"topic": self.master_avail_topic},
+                    {"topic": self.extract_efficiency_avail_topic},
+                ],
+                "availability_mode": "all",
+                "value_template": "{{ value_json.extract_efficiency }}",
+                "unit_of_measurement": "%",
+                "state_class": "measurement",
+                "device": device_info,
+            }
+            self.publish(ext_eff_config_topic, ext_eff_payload)
+            time.sleep(0.1)
+
+            # Register Condensation Drop Sensor (no device_class because deltas can go negative)
+            cond_config_topic: str = (
+                f"homeassistant/sensor/{self.client_id}_condensation/config"
+            )
+            cond_payload: Dict[str, Any] = {
+                "name": "Condensation Drop",
+                "unique_id": f"{self.client_id}_{device_serial}_condensation",
+                "state_topic": self.condensation_state_topic,
+                "availability": [
+                    {"topic": self.master_avail_topic},
+                    {"topic": self.condensation_avail_topic},
+                ],
+                "availability_mode": "all",
+                "value_template": "{{ value_json.condensation_drop }}",
+                "unit_of_measurement": "g/m³",
+                "state_class": "measurement",
+                "device": device_info,
+            }
+            self.publish(cond_config_topic, cond_payload)
+            time.sleep(0.1)
+
             sys_sensors: List[Tuple] = [
-                ("pico_temp", "Internal CPU Temp", "temperature", "°C", "measurement"),
-                ("rssi", "Signal Strength", "signal_strength", "dBm", "measurement"),
+                (
+                    "pico_temp",
+                    "Internal CPU Temp",
+                    "temperature",
+                    "°C",
+                    "measurement",
+                ),
+                (
+                    "rssi",
+                    "Signal Strength",
+                    "signal_strength",
+                    "dBm",
+                    "measurement",
+                ),
                 ("uptime", "Uptime", "duration", "s", None),
                 ("version", "Firmware Version", None, None, None),
                 ("reconnects", "Reconnect Count", None, None, None),
@@ -586,12 +823,12 @@ async def main() -> None:
 
         if topic_str == network_controller.relay_cmd_topic:
             if msg_str.upper() == "ON":
-                relay_pin.value(1) 
+                relay_pin.value(1)
                 network_controller.publish(
                     network_controller.relay_state_topic, "ON", retain=True
                 )
             elif msg_str.upper() == "OFF":
-                relay_pin.value(0) 
+                relay_pin.value(0)
                 network_controller.publish(
                     network_controller.relay_state_topic, "OFF", retain=True
                 )
@@ -599,7 +836,9 @@ async def main() -> None:
         elif topic_str == network_controller.ota_cmd_topic:
             if msg_str.upper() == "PRESS":
                 try:
-                    internal_volts = internal_temp_sensor.read_u16() * (3.3 / 65535)
+                    internal_volts = internal_temp_sensor.read_u16() * (
+                        3.3 / 65535
+                    )
                     pico_temp_c = round(
                         27 - (internal_volts - 0.706) / 0.001721, 1
                     )
@@ -618,7 +857,7 @@ async def main() -> None:
                     network_controller.publish(
                         f"homeassistant/sensor/{client_id}_sys/state", sys_data
                     )
-                    
+
                     with open("/ota_pending.flag", "w") as f:
                         f.write("pending")
 
@@ -634,7 +873,7 @@ async def main() -> None:
                     network_controller.publish(
                         f"homeassistant/sensor/{client_id}_sys/state", sys_data
                     )
-                    
+
                     ugit.pull_all(
                         isconnected=True,
                         ignore=[
@@ -650,28 +889,32 @@ async def main() -> None:
                     try:
                         with open("/ugit_log.txt", "r") as log_file:
                             log_lines: List[str] = log_file.readlines()
-                            
+
                         updated_files: List[str] = []
                         for line in log_lines:
                             clean_line: str = line.strip()
-                            if "updated" in clean_line or "downloaded" in clean_line:
+                            if (
+                                "updated" in clean_line
+                                or "downloaded" in clean_line
+                            ):
                                 parts: List[str] = clean_line.split(" ")
                                 if parts:
                                     file_name: str = parts[0].lstrip("/")
                                     if file_name not in updated_files:
                                         updated_files.append(file_name)
-                                        
+
                         if updated_files:
                             system_status = f"nominal - ota files: {', '.join(updated_files)}"
                         else:
                             system_status = "nominal - ota no files changed"
-                            
+
                         sys_data["status"] = system_status
                         network_controller.publish(
-                            f"homeassistant/sensor/{client_id}_sys/state", sys_data
+                            f"homeassistant/sensor/{client_id}_sys/state",
+                            sys_data,
                         )
                         time.sleep(2)
-                        
+
                     except OSError:
                         pass
 
@@ -679,7 +922,7 @@ async def main() -> None:
                         os.remove("/ota_pending.flag")
                     except OSError:
                         pass
-                    
+
                     system_status = "nominal - ota complete, rebooting"
                     sys_data["status"] = system_status
                     network_controller.publish(
@@ -705,13 +948,21 @@ async def main() -> None:
     discovery_sent: bool = False
     last_heartbeat_time_secs: float = 0
     last_loop_success_secs: float = time.time()
+    last_efficiency: float = -999.0
+    last_eff_avail: str = "unknown"
+    last_extract_efficiency: float = -999.0
+    last_extract_eff_avail: str = "unknown"
+    last_condensation: float = -999.0
+    last_cond_avail: str = "unknown"
 
     while True:
         if watchdog is not None:
             watchdog.feed()
         now_secs = time.time()
 
-        if network_controller.client is not None and (now_secs - last_loop_success_secs > 120):
+        if network_controller.client is not None and (
+            now_secs - last_loop_success_secs > 120
+        ):
             system_status = "error - main loop deadlock, forcing reset"
             print(system_status)
             time.sleep(1)
@@ -743,9 +994,7 @@ async def main() -> None:
                     current_state,
                     retain=True,
                 )
-                last_heartbeat_time_secs = (
-                    now_secs - heartbeat_interval_secs
-                )
+                last_heartbeat_time_secs = now_secs - heartbeat_interval_secs
 
         network_controller.check_messages()
 
@@ -758,9 +1007,7 @@ async def main() -> None:
             force_heartbeat or status_changed
         ) and network_controller.client is not None:
             internal_volts = internal_temp_sensor.read_u16() * (3.3 / 65535)
-            pico_temp_c = round(
-                27 - (internal_volts - 0.706) / 0.001721, 1
-            )
+            pico_temp_c = round(27 - (internal_volts - 0.706) / 0.001721, 1)
 
             sys_data = {
                 "pico_temp": pico_temp_c,
@@ -772,7 +1019,7 @@ async def main() -> None:
                 "crash_log": last_crash_log,
                 "status": system_status,
             }
-            
+
             if network_controller.publish(
                 f"homeassistant/sensor/{client_id}_sys/state", sys_data
             ):
@@ -782,12 +1029,14 @@ async def main() -> None:
                         last_crash_log = ""
                     except OSError:
                         pass
-                
+
                 last_published_status = system_status
-                
+
                 if system_status.startswith("recovered"):
                     system_status = "nominal - mainloop"
-                    await asyncio.sleep(2)  # Give HA time to process the logbook entry
+                    await asyncio.sleep(
+                        2
+                    )  # Give HA time to process the logbook entry
 
             if force_heartbeat:
                 force_sensor_publish = True
@@ -889,6 +1138,134 @@ async def main() -> None:
                     offline_ducts.append(duct_name)
 
             await asyncio.sleep(0.1)
+
+        intake_info: Dict[str, Any] = active_ducts[2]
+        supply_info: Dict[str, Any] = active_ducts[3]
+        extract_info: Dict[str, Any] = active_ducts[4]
+        exhaust_info: Dict[str, Any] = active_ducts[5]
+
+        # Calculate and publish supply-side heat exchanger efficiency
+        if (
+            intake_info["last_avail"] == "online"
+            and supply_info["last_avail"] == "online"
+            and extract_info["last_avail"] == "online"
+        ):
+            efficiency: Optional[float] = calculate_mvhr_efficiency(
+                supply_temp=supply_info["last_temp"],
+                extract_temp=extract_info["last_temp"],
+                intake_temp=intake_info["last_temp"],
+            )
+        else:
+            efficiency = None
+
+        eff_avail: str = "online" if efficiency is not None else "offline"
+        eff_avail_changed: bool = eff_avail != last_eff_avail
+
+        if force_sensor_publish or eff_avail_changed:
+            if network_controller.publish(
+                network_controller.efficiency_avail_topic,
+                eff_avail,
+            ):
+                last_eff_avail = eff_avail
+
+        if efficiency is not None:
+            eff_changed: bool = (
+                abs(efficiency - last_efficiency)
+                >= efficiency_change_threshold_pct
+            )
+            if force_sensor_publish or eff_avail_changed or eff_changed:
+                eff_payload: Dict[str, float] = {"efficiency": efficiency}
+                if network_controller.publish(
+                    network_controller.efficiency_state_topic, eff_payload
+                ):
+                    last_efficiency = efficiency
+
+        # Calculate and publish extract-side heat exchanger efficiency
+        if (
+            intake_info["last_avail"] == "online"
+            and extract_info["last_avail"] == "online"
+            and exhaust_info["last_avail"] == "online"
+        ):
+            extract_efficiency: Optional[float] = (
+                calculate_mvhr_extract_efficiency(
+                    extract_temp=extract_info["last_temp"],
+                    exhaust_temp=exhaust_info["last_temp"],
+                    intake_temp=intake_info["last_temp"],
+                )
+            )
+        else:
+            extract_efficiency = None
+
+        ext_eff_avail: str = (
+            "online" if extract_efficiency is not None else "offline"
+        )
+        ext_eff_avail_changed: bool = ext_eff_avail != last_extract_eff_avail
+
+        if force_sensor_publish or ext_eff_avail_changed:
+            if network_controller.publish(
+                network_controller.extract_efficiency_avail_topic,
+                ext_eff_avail,
+            ):
+                last_extract_eff_avail = ext_eff_avail
+
+        if extract_efficiency is not None:
+            ext_eff_changed: bool = (
+                abs(extract_efficiency - last_extract_efficiency)
+                >= efficiency_change_threshold_pct
+            )
+            if (
+                force_sensor_publish
+                or ext_eff_avail_changed
+                or ext_eff_changed
+            ):
+                ext_eff_payload: Dict[str, float] = {
+                    "extract_efficiency": extract_efficiency
+                }
+                if network_controller.publish(
+                    network_controller.extract_efficiency_state_topic,
+                    ext_eff_payload,
+                ):
+                    last_extract_efficiency = extract_efficiency
+
+        # Calculate and publish condensation drop (g/m³ removed inside the core)
+        if (
+            extract_info["last_avail"] == "online"
+            and exhaust_info["last_avail"] == "online"
+        ):
+            condensation_drop: Optional[float] = calculate_condensation_drop(
+                extract_temp=extract_info["last_temp"],
+                extract_hum=extract_info["last_hum"],
+                exhaust_temp=exhaust_info["last_temp"],
+                exhaust_hum=exhaust_info["last_hum"],
+            )
+        else:
+            condensation_drop = None
+
+        cond_avail: str = (
+            "online" if condensation_drop is not None else "offline"
+        )
+        cond_avail_changed: bool = cond_avail != last_cond_avail
+
+        if force_sensor_publish or cond_avail_changed:
+            if network_controller.publish(
+                network_controller.condensation_avail_topic,
+                cond_avail,
+            ):
+                last_cond_avail = cond_avail
+
+        if condensation_drop is not None:
+            cond_changed: bool = (
+                abs(condensation_drop - last_condensation)
+                >= condensation_change_threshold_gm3
+            )
+            if force_sensor_publish or cond_avail_changed or cond_changed:
+                cond_payload: Dict[str, float] = {
+                    "condensation_drop": condensation_drop
+                }
+                if network_controller.publish(
+                    network_controller.condensation_state_topic, cond_payload
+                ):
+                    last_condensation = condensation_drop
 
         if bus_fault_detected:
             system_status = "error - i2c multiplexer error"
