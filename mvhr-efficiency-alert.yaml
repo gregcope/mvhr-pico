@@ -1,14 +1,7 @@
 alias: 'Alert: MVHR Efficiency & Condensation'
 description: >-
-  Reports sustained latent heat recovery (condensation) and alerts when
-  supply efficiency stays low while running in cold weather.
-trigger_variables:
-  cond_min_gm3: 0.5
-  hold_mins: 15
-  eff_min_pct: 70
-  hold_hours: 2
-  max_intake_c: 16
-  cooldown_secs: 43200
+  Reports sustained latent heat recovery (condensation) and alerts when supply
+  efficiency stays low while running in cold weather.
 triggers:
   - trigger: numeric_state
     id: condensing
@@ -23,10 +16,6 @@ triggers:
     for:
       hours: 2
 conditions:
-  - condition: template
-    value_template: >-
-      {{ trigger.from_state is not none and
-         trigger.from_state.state not in ['unknown', 'unavailable'] }}
   - condition: state
     entity_id: switch.tasmota_mvhr
     state: 'on'
@@ -50,17 +39,18 @@ conditions:
             below: 16
 actions:
   - variables:
-      drop: "{{ states('sensor.loft_mvhr_monitor_condensation_drop') }}"
-      sup_eff: "{{ states('sensor.loft_mvhr_monitor_heat_exchanger_efficiency') }}"
-      ext_eff: "{{ states('sensor.loft_mvhr_monitor_extract_heat_exchanger_efficiency') }}"
-      pwr: "{{ states('sensor.tasmota_mvhr_energy_power') }}"
-      alert_title: >-
+      drop: '{{ states(''sensor.loft_mvhr_monitor_condensation_drop'') }}'
+      sup_eff: '{{ states(''sensor.loft_mvhr_monitor_heat_exchanger_efficiency'') }}'
+      ext_eff: >-
+        {{ states('sensor.loft_mvhr_monitor_extract_heat_exchanger_efficiency') }}
+      pwr: '{{ states(''sensor.tasmota_mvhr_energy_power'') }}'
+      alert_title: |-
         {%- if trigger.id == 'condensing' -%}
           MVHR Recovering Latent Heat
         {%- else -%}
           Alert: MVHR low efficiency while running
         {%- endif -%}
-      alert_text: >-
+      alert_text: |-
         {%- if trigger.id == 'condensing' -%}
           Bonus latent heat recovery active: {{ drop }} g/m³ condensing in the core for {{ hold_mins }}m (Supply eff: {{ sup_eff }}%, Extract eff: {{ ext_eff }}%).
         {%- else -%}
@@ -77,4 +67,11 @@ actions:
       title: '{{ alert_title }}'
       message: '{{ alert_text }}'
       notification_id: '{{ this.entity_id }}_{{ trigger.id }}'
+trigger_variables:
+  cond_min_gm3: 0.5
+  hold_mins: 15
+  eff_min_pct: 70
+  hold_hours: 2
+  max_intake_c: 16
+  cooldown_secs: 43200
 mode: single
