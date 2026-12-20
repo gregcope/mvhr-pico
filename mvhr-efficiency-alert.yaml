@@ -1,4 +1,4 @@
-alias: 'MVHR Efficiency & Condensation Alerts'
+alias: 'Alert: MVHR Efficiency & Condensation'
 description: >-
   Reports sustained latent heat recovery (condensation) and alerts when
   supply efficiency stays low while running in cold weather.
