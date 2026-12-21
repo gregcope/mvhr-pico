@@ -119,7 +119,7 @@ actions:
               {%- if delta > delta_alert -%}
                 {%- set ns.reasons = ns.reasons + ['Wet max ' ~ (wet | round(1)) ~ '% > dry median ' ~ (dry[1] | round(1)) ~ '% (delta ' ~ delta ~ '% > ' ~ delta_alert ~ '%)'] -%}
               {%- endif -%}
-              Extended {{ t }} (+5 mins, run {{ repeat.index }}/{{ max_extensions }}): {{ ns.reasons | join('; ') if ns.reasons else 'Thresholds cleared' }}.
+              Bathroom humidity still elevated (+5 mins, run {{ repeat.index }}/{{ max_extensions }} at {{ t }}): {{ ns.reasons | join('; ') if ns.reasons else 'Thresholds cleared' }}.
   - action: switch.turn_off
     target:
       entity_id: switch.loft_mvhr_monitor_boost
