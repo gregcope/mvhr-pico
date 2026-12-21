@@ -1,8 +1,8 @@
 alias: MVHR Shower Boost
 description: >-
   Triggers and extends MVHR boost for bathroom humidity ramps or plumes,
-  anchored to the lounge dry reference (sensor.i_9psl_humidity) with a
-  20m initial hold and a hard runtime cap.
+  anchored to a lounge/west-wing dry median with a 20m initial hold and a
+  hard runtime cap.
 mode: single
 max_exceeded: silent
 variables:
@@ -27,7 +27,10 @@ triggers:
         states('sensor.xiamo_2_humidity') | float(0),
         states('sensor.i_9psl_humidity_2') | float(0)
       ] | max %}
-      {% set dry_ref = states('sensor.i_9psl_humidity') | float(0) %}
+      {% set dry_vals = [states('sensor.i_9psl_humidity'), states('sensor.xiamo_7_humidity')]
+        | reject('in', ['unknown', 'unavailable', 'none', ''])
+        | map('float') | list | sort %}
+      {% set dry_ref = (dry_vals[0] if dry_vals | length == 1 else ((dry_vals[0] + dry_vals[1]) / 2)) if dry_vals | length > 0 else 0 %}
       {{ (wet - dry_ref) > 8.0 }}
 conditions:
   - condition: state
@@ -43,6 +46,7 @@ actions:
       entity_id: switch.loft_mvhr_monitor_boost
   - action: notify.persistent_notification
     data:
+      notification_id: mvhr_shower_boost
       title: MVHR Shower Boost On
       message: >-
         {%- set t = now().strftime('%H:%M') -%}
@@ -55,8 +59,11 @@ actions:
           states('sensor.xiamo_2_humidity') | float(0),
           states('sensor.i_9psl_humidity_2') | float(0)
         ] | max -%}
-        {%- set dry_ref = states('sensor.i_9psl_humidity') | float(0) -%}
-        Boost On {{ t }} ({{ trig }}, {{ rate }}%/min): Wet max {{ wet | round(1) }}% vs lounge ref {{ dry_ref | round(1) }}%.
+        {%- set dry_vals = [states('sensor.i_9psl_humidity'), states('sensor.xiamo_7_humidity')]
+          | reject('in', ['unknown', 'unavailable', 'none', ''])
+          | map('float') | list | sort -%}
+        {%- set dry_ref = (dry_vals[0] if dry_vals | length == 1 else ((dry_vals[0] + dry_vals[1]) / 2)) if dry_vals | length > 0 else 0 -%}
+        Boost On {{ t }} ({{ trig }}, {{ rate }}%/min): Wet max {{ wet | round(1) }}% vs dry ref {{ dry_ref | round(1) }}%.
   - delay: '00:20:00'
   - repeat:
       while:
@@ -80,18 +87,25 @@ actions:
                   states('sensor.xiamo_2_humidity') | float(0),
                   states('sensor.i_9psl_humidity_2') | float(0)
                 ] | max %}
-                {% set dry_ref = states('sensor.i_9psl_humidity') | float(0) %}
+                {% set dry_vals = [states('sensor.i_9psl_humidity'), states('sensor.xiamo_7_humidity')]
+                  | reject('in', ['unknown', 'unavailable', 'none', ''])
+                  | map('float') | list | sort %}
+                {% set dry_ref = (dry_vals[0] if dry_vals | length == 1 else ((dry_vals[0] + dry_vals[1]) / 2)) if dry_vals | length > 0 else 0 %}
                 {{ (wet - dry_ref) > delta_alert }}
       sequence:
         - delay: '00:05:00'
         - action: notify.persistent_notification
           data:
+            notification_id: mvhr_shower_boost
             title: MVHR Shower Boost Extended
             message: >-
               {%- set t = now().strftime('%H:%M') -%}
               {%- set ec = states('sensor.ensuitebathroomhumiditychange') | float(0) | round(1) -%}
               {%- set fc = states('sensor.familybathroomhumiditychange') | float(0) | round(1) -%}
-              {%- set dry_ref = states('sensor.i_9psl_humidity') | float(0) | round(1) -%}
+              {%- set dry_vals = [states('sensor.i_9psl_humidity'), states('sensor.xiamo_7_humidity')]
+                | reject('in', ['unknown', 'unavailable', 'none', ''])
+                | map('float') | list | sort -%}
+              {%- set dry_ref = ((dry_vals[0] if dry_vals | length == 1 else ((dry_vals[0] + dry_vals[1]) / 2)) if dry_vals | length > 0 else 0) | round(1) -%}
               {%- set rooms = [
                 ('Family Bathroom', states('sensor.xiamo_4_humidity') | float(0)),
                 ('Ensuite', states('sensor.xiamo_2_humidity') | float(0)),
@@ -107,7 +121,7 @@ actions:
               {%- for name, val in rooms -%}
                 {%- set d = (val - dry_ref) | round(1) -%}
                 {%- if d > delta_alert -%}
-                  {%- set ns.reasons = ns.reasons + [name ~ ' ' ~ (val | round(1)) ~ '% vs lounge ' ~ dry_ref ~ '% (delta ' ~ d ~ '% > ' ~ delta_alert ~ '%)'] -%}
+                  {%- set ns.reasons = ns.reasons + [name ~ ' ' ~ (val | round(1)) ~ '% vs dry ref ' ~ dry_ref ~ '% (delta ' ~ d ~ '% > ' ~ delta_alert ~ '%)'] -%}
                 {%- endif -%}
               {%- endfor -%}
               Bathroom humidity still elevated (+5 mins, run {{ repeat.index }}/{{ max_extensions }} at {{ t }}): {{ ns.reasons | join('; ') if ns.reasons else 'Thresholds cleared' }}.
@@ -116,5 +130,6 @@ actions:
       entity_id: switch.loft_mvhr_monitor_boost
   - action: notify.persistent_notification
     data:
+      notification_id: mvhr_shower_boost
       title: MVHR Shower Boost Off
       message: Shower boost complete or levels back to normal.
