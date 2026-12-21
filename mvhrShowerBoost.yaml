@@ -91,23 +91,25 @@ actions:
               {%- set t = now().strftime('%H:%M') -%}
               {%- set ec = states('sensor.ensuitebathroomhumiditychange') | float(0) | round(1) -%}
               {%- set fc = states('sensor.familybathroomhumiditychange') | float(0) | round(1) -%}
-              {%- set wet = [
-                states('sensor.xiamo_4_humidity') | float(0),
-                states('sensor.xiamo_2_humidity') | float(0),
-                states('sensor.i_9psl_humidity_2') | float(0)
-              ] | max -%}
-              {%- set dry_ref = states('sensor.i_9psl_humidity') | float(0) -%}
-              {%- set delta = (wet - dry_ref) | round(1) -%}
+              {%- set dry_ref = states('sensor.i_9psl_humidity') | float(0) | round(1) -%}
+              {%- set rooms = [
+                ('Family Bathroom', states('sensor.xiamo_4_humidity') | float(0)),
+                ('Ensuite', states('sensor.xiamo_2_humidity') | float(0)),
+                ('Bedroom', states('sensor.i_9psl_humidity_2') | float(0))
+              ] -%}
               {%- set ns = namespace(reasons=[]) -%}
               {%- if ec > humidity_alert -%}
-                {%- set ns.reasons = ns.reasons + ['Ensuite ' ~ ec ~ '%/min > ' ~ humidity_alert ~ '%/min'] -%}
+                {%- set ns.reasons = ns.reasons + ['Ensuite rate ' ~ ec ~ '%/min > ' ~ humidity_alert ~ '%/min'] -%}
               {%- endif -%}
               {%- if fc > humidity_alert -%}
-                {%- set ns.reasons = ns.reasons + ['Family ' ~ fc ~ '%/min > ' ~ humidity_alert ~ '%/min'] -%}
+                {%- set ns.reasons = ns.reasons + ['Family rate ' ~ fc ~ '%/min > ' ~ humidity_alert ~ '%/min'] -%}
               {%- endif -%}
-              {%- if delta > delta_alert -%}
-                {%- set ns.reasons = ns.reasons + ['Wet max ' ~ (wet | round(1)) ~ '% > lounge ref ' ~ (dry_ref | round(1)) ~ '% (delta ' ~ delta ~ '% > ' ~ delta_alert ~ '%)'] -%}
-              {%- endif -%}
+              {%- for name, val in rooms -%}
+                {%- set d = (val - dry_ref) | round(1) -%}
+                {%- if d > delta_alert -%}
+                  {%- set ns.reasons = ns.reasons + [name ~ ' ' ~ (val | round(1)) ~ '% vs lounge ' ~ dry_ref ~ '% (delta ' ~ d ~ '% > ' ~ delta_alert ~ '%)'] -%}
+                {%- endif -%}
+              {%- endfor -%}
               Bathroom humidity still elevated (+5 mins, run {{ repeat.index }}/{{ max_extensions }} at {{ t }}): {{ ns.reasons | join('; ') if ns.reasons else 'Thresholds cleared' }}.
   - action: switch.turn_off
     target:
