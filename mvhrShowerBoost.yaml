@@ -1,8 +1,8 @@
 alias: MVHR Shower Boost
 description: >-
   Triggers and extends MVHR boost for bathroom humidity ramps or plumes,
-  anchored against drier indoor rooms (excluding the bedroom) with a 20m
-  initial hold and a hard runtime cap.
+  anchored to the lounge dry reference (sensor.i_9psl_humidity) with a
+  20m initial hold and a hard runtime cap.
 mode: single
 max_exceeded: silent
 variables:
@@ -24,14 +24,11 @@ triggers:
     value_template: >-
       {% set wet = [
         states('sensor.xiamo_4_humidity') | float(0),
+        states('sensor.xiamo_2_humidity') | float(0),
         states('sensor.i_9psl_humidity_2') | float(0)
       ] | max %}
-      {% set dry = [
-        states('sensor.i_9psl_humidity') | float(0),
-        states('sensor.xiamo_2_humidity') | float(0),
-        states('sensor.awair_element_59410_humidity') | float(0)
-      ] | sort %}
-      {{ (wet - dry[1]) > 8.0 }}
+      {% set dry_ref = states('sensor.i_9psl_humidity') | float(0) %}
+      {{ (wet - dry_ref) > 8.0 }}
 conditions:
   - condition: state
     entity_id: switch.tasmota_mvhr
@@ -51,17 +48,15 @@ actions:
         {%- set t = now().strftime('%H:%M') -%}
         {%- set ec = states('sensor.ensuitebathroomhumiditychange') | float(0) | round(1) -%}
         {%- set fc = states('sensor.familybathroomhumiditychange') | float(0) | round(1) -%}
-        {%- set rate = ec if trigger.id == 'ensuite_humidity' else (fc if trigger.id == 'family_humidity' else ([ec, fc] | max)) -%}
+        {%- set trig = trigger.id if trigger is defined and trigger.id is defined else 'manual' -%}
+        {%- set rate = ec if trig == 'ensuite_humidity' else (fc if trig == 'family_humidity' else ([ec, fc] | max)) -%}
         {%- set wet = [
           states('sensor.xiamo_4_humidity') | float(0),
+          states('sensor.xiamo_2_humidity') | float(0),
           states('sensor.i_9psl_humidity_2') | float(0)
         ] | max -%}
-        {%- set dry = [
-          states('sensor.i_9psl_humidity') | float(0),
-          states('sensor.xiamo_2_humidity') | float(0),
-          states('sensor.awair_element_59410_humidity') | float(0)
-        ] | sort -%}
-        Boost On {{ t }} ({{ trigger.id }}, {{ rate }}%/min): Wet max {{ wet | round(1) }}% vs dry median {{ dry[1] | round(1) }}%.
+        {%- set dry_ref = states('sensor.i_9psl_humidity') | float(0) -%}
+        Boost On {{ t }} ({{ trig }}, {{ rate }}%/min): Wet max {{ wet | round(1) }}% vs lounge ref {{ dry_ref | round(1) }}%.
   - delay: '00:20:00'
   - repeat:
       while:
@@ -82,14 +77,11 @@ actions:
               value_template: >-
                 {% set wet = [
                   states('sensor.xiamo_4_humidity') | float(0),
+                  states('sensor.xiamo_2_humidity') | float(0),
                   states('sensor.i_9psl_humidity_2') | float(0)
                 ] | max %}
-                {% set dry = [
-                  states('sensor.i_9psl_humidity') | float(0),
-                  states('sensor.xiamo_2_humidity') | float(0),
-                  states('sensor.awair_element_59410_humidity') | float(0)
-                ] | sort %}
-                {{ (wet - dry[1]) > delta_alert }}
+                {% set dry_ref = states('sensor.i_9psl_humidity') | float(0) %}
+                {{ (wet - dry_ref) > delta_alert }}
       sequence:
         - delay: '00:05:00'
         - action: notify.persistent_notification
@@ -101,14 +93,11 @@ actions:
               {%- set fc = states('sensor.familybathroomhumiditychange') | float(0) | round(1) -%}
               {%- set wet = [
                 states('sensor.xiamo_4_humidity') | float(0),
+                states('sensor.xiamo_2_humidity') | float(0),
                 states('sensor.i_9psl_humidity_2') | float(0)
               ] | max -%}
-              {%- set dry = [
-                states('sensor.i_9psl_humidity') | float(0),
-                states('sensor.xiamo_2_humidity') | float(0),
-                states('sensor.awair_element_59410_humidity') | float(0)
-              ] | sort -%}
-              {%- set delta = (wet - dry[1]) | round(1) -%}
+              {%- set dry_ref = states('sensor.i_9psl_humidity') | float(0) -%}
+              {%- set delta = (wet - dry_ref) | round(1) -%}
               {%- set ns = namespace(reasons=[]) -%}
               {%- if ec > humidity_alert -%}
                 {%- set ns.reasons = ns.reasons + ['Ensuite ' ~ ec ~ '%/min > ' ~ humidity_alert ~ '%/min'] -%}
@@ -117,7 +106,7 @@ actions:
                 {%- set ns.reasons = ns.reasons + ['Family ' ~ fc ~ '%/min > ' ~ humidity_alert ~ '%/min'] -%}
               {%- endif -%}
               {%- if delta > delta_alert -%}
-                {%- set ns.reasons = ns.reasons + ['Wet max ' ~ (wet | round(1)) ~ '% > dry median ' ~ (dry[1] | round(1)) ~ '% (delta ' ~ delta ~ '% > ' ~ delta_alert ~ '%)'] -%}
+                {%- set ns.reasons = ns.reasons + ['Wet max ' ~ (wet | round(1)) ~ '% > lounge ref ' ~ (dry_ref | round(1)) ~ '% (delta ' ~ delta ~ '% > ' ~ delta_alert ~ '%)'] -%}
               {%- endif -%}
               Bathroom humidity still elevated (+5 mins, run {{ repeat.index }}/{{ max_extensions }} at {{ t }}): {{ ns.reasons | join('; ') if ns.reasons else 'Thresholds cleared' }}.
   - action: switch.turn_off
