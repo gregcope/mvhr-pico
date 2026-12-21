@@ -1,13 +1,14 @@
 alias: MVHR Shower Boost
 description: >-
   Triggers and extends MVHR boost for bathroom humidity ramps or plumes,
-  anchored against drier indoor rooms with a hard runtime cap.
+  anchored against drier indoor rooms (excluding the bedroom) with a 20m
+  initial hold and a hard runtime cap.
 mode: single
 max_exceeded: silent
 variables:
   humidity_alert: 3.0
   delta_alert: 8.0
-  max_extensions: 6 # 15m base + 6 x 5m = 45m cap
+  max_extensions: 5 # 20m base + 5 x 5m = 45m cap
 trigger_variables:
   mvhr_power_min: 0
   mvhr_power_max: 75
@@ -48,6 +49,9 @@ actions:
       title: MVHR Shower Boost On
       message: >-
         {%- set t = now().strftime('%H:%M') -%}
+        {%- set ec = states('sensor.ensuitebathroomhumiditychange') | float(0) | round(1) -%}
+        {%- set fc = states('sensor.familybathroomhumiditychange') | float(0) | round(1) -%}
+        {%- set rate = ec if trigger.id == 'ensuite_humidity' else (fc if trigger.id == 'family_humidity' else ([ec, fc] | max)) -%}
         {%- set wet = [
           states('sensor.xiamo_4_humidity') | float(0),
           states('sensor.i_9psl_humidity_2') | float(0)
@@ -57,8 +61,8 @@ actions:
           states('sensor.xiamo_2_humidity') | float(0),
           states('sensor.awair_element_59410_humidity') | float(0)
         ] | sort -%}
-        Boost On {{ t }} ({{ trigger.id }}): Wet max {{ wet | round(1) }}% vs dry median {{ dry[1] | round(1) }}%.
-  - delay: '00:15:00'
+        Boost On {{ t }} ({{ trigger.id }}, {{ rate }}%/min): Wet max {{ wet | round(1) }}% vs dry median {{ dry[1] | round(1) }}%.
+  - delay: '00:20:00'
   - repeat:
       while:
         - condition: state
@@ -91,7 +95,31 @@ actions:
         - action: notify.persistent_notification
           data:
             title: MVHR Shower Boost Extended
-            message: Bathroom humidity still elevated (+5 mins).
+            message: >-
+              {%- set t = now().strftime('%H:%M') -%}
+              {%- set ec = states('sensor.ensuitebathroomhumiditychange') | float(0) | round(1) -%}
+              {%- set fc = states('sensor.familybathroomhumiditychange') | float(0) | round(1) -%}
+              {%- set wet = [
+                states('sensor.xiamo_4_humidity') | float(0),
+                states('sensor.i_9psl_humidity_2') | float(0)
+              ] | max -%}
+              {%- set dry = [
+                states('sensor.i_9psl_humidity') | float(0),
+                states('sensor.xiamo_2_humidity') | float(0),
+                states('sensor.awair_element_59410_humidity') | float(0)
+              ] | sort -%}
+              {%- set delta = (wet - dry[1]) | round(1) -%}
+              {%- set ns = namespace(reasons=[]) -%}
+              {%- if ec > humidity_alert -%}
+                {%- set ns.reasons = ns.reasons + ['Ensuite ' ~ ec ~ '%/min > ' ~ humidity_alert ~ '%/min'] -%}
+              {%- endif -%}
+              {%- if fc > humidity_alert -%}
+                {%- set ns.reasons = ns.reasons + ['Family ' ~ fc ~ '%/min > ' ~ humidity_alert ~ '%/min'] -%}
+              {%- endif -%}
+              {%- if delta > delta_alert -%}
+                {%- set ns.reasons = ns.reasons + ['Wet max ' ~ (wet | round(1)) ~ '% > dry median ' ~ (dry[1] | round(1)) ~ '% (delta ' ~ delta ~ '% > ' ~ delta_alert ~ '%)'] -%}
+              {%- endif -%}
+              Extended {{ t }} (+5 mins, run {{ repeat.index }}/{{ max_extensions }}): {{ ns.reasons | join('; ') if ns.reasons else 'Thresholds cleared' }}.
   - action: switch.turn_off
     target:
       entity_id: switch.loft_mvhr_monitor_boost
