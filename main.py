@@ -30,7 +30,7 @@ except ImportError:
     Optional = object
     Tuple = tuple
 
-app_version: str = "1.9.4"
+app_version: str = "1.9.6"
 
 # ==========================================
 # 1. CONFIGURATION
@@ -1153,6 +1153,8 @@ async def main() -> None:
                             "/haAlert.yaml",
                             "/mvhr-trigger.yaml",
                             "/mvhr-efficiency-alert.yaml",
+                            "/mvhrShowerBoost.yaml",
+                            "/humidity-review.csv",
                             "/secrets.py",
                             "/secrets_example.py",
                             "/config.json",
